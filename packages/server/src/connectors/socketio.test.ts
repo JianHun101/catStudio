@@ -107,8 +107,14 @@ vi.mock('../handoff/index.js', () => ({
   injectSummaryIntoSystem: vi.fn((msgs) => msgs),
   // 默认不重定向；AC3 测试里 mockReturnValue 命中子会话
   resolveHandoffTarget: vi.fn(() => null),
-  // 摘要替代压缩的生成器——测试里 mockResolvedValue 控制生成内容/失败
-  generateFullSummary: vi.fn(),
+  // 摘要替代压缩的生成器——测试里 mockResolvedValue 控制生成内容/失败。
+  // 默认空摘要（= 生成失败语义），避免未显式 mock 的用例拿到 undefined 崩在消费点。
+  generateFullSummary: vi.fn(async () => ({
+    summary: '',
+    coveredToId: null,
+    coveredToAt: null,
+    coveredCount: 0,
+  })),
 }))
 
 // 评估采样是 fire-and-forget 旁路：不 mock 的话判官评分会经同一 mocked
@@ -492,6 +498,21 @@ describe('socketio connector', () => {
       expect(call[1].welcome.content).not.toContain('@店长')
     })
 
+    it('已删（回收站）会话 → 拒绝 join、不推历史、回 ERROR（T2）', () => {
+      getDb()
+        .prepare(`UPDATE sessions SET deleted_at = '2026-01-02T00:00:00.000Z' WHERE id = ?`)
+        .run('session-1')
+
+      const handlers = socketHandlers.get(Events.JOIN_SESSION)
+      handlers![0]('session-1')
+
+      expect(mockSocketJoin).not.toHaveBeenCalledWith('session:session-1')
+      expect(mockSocketEmit).toHaveBeenCalledWith(Events.ERROR, {
+        message: '会话不存在或已删除',
+      })
+      expect(mockSocketEmit).not.toHaveBeenCalledWith(Events.SESSION_HISTORY, expect.anything())
+    })
+
     it('includes history messages in SESSION_HISTORY', () => {
       // 插入历史消息
       const db = getDb()
@@ -519,6 +540,137 @@ describe('socketio connector', () => {
       expect(history[1].role).toBe('agent')
       // 确认 camelCase 转换
       expect(history[0].sessionId).toBe('session-1')
+    })
+
+    it('CONTEXT_WINDOW_STATS 按折叠窗口估算：有就绪摘要块时显著低于逐条累加', async () => {
+      const savedMax = process.env.MAX_CONTEXT_TOKENS
+      process.env.MAX_CONTEXT_TOKENS = '128000'
+      try {
+        const db = getDb()
+        const long = '猫'.repeat(2500) // 3750 token + 50 开销
+        const insert = db.prepare(
+          `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+           VALUES (?, 'session-1', 'user', ?, '[]', ?)`
+        )
+        for (let i = 0; i < 24; i++) {
+          insert.run(`ctx-${i}`, long, `2026-08-01 00:00:${String(i).padStart(2, '0')}`)
+        }
+        const summary = '历史摘要内容'.repeat(20) // 就绪块（content 非空）
+        db.prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`).run(
+          JSON.stringify([
+            {
+              id: 'fold-1',
+              createdAt: '2026-08-01T00:00:00Z',
+              tokenCount: 100,
+              content: summary,
+              coveredThrough: 24,
+            },
+          ])
+        )
+
+        socketHandlers.get(Events.JOIN_SESSION)![0]('session-1')
+
+        const statsCall = mockSocketEmit.mock.calls.find(
+          (c: any[]) => c[0] === Events.CONTEXT_WINDOW_STATS
+        )!
+        expect(statsCall).toBeDefined()
+        const stats = statsCall[1]
+        const raw = estimateTokens('You are a cat.') + 24 * (estimateTokens(long) + 50)
+        expect(stats.maxContextTokens).toBe(128000)
+        expect(stats.contextTokens).toBeLessThan(128000 * 0.8)
+        // 判别力核心：旧口径 = raw(≈91k, 71% 窗口) 也能过 <80% 那条，必须再钉 < raw×0.6
+        expect(stats.contextTokens).toBeLessThan(raw * 0.6)
+
+        // 与公式对齐：system + 摘要块 + 最近窗口（kept 由折叠函数自身给出）
+        const { applySummaryReplace, buildSummaryBlockMessage } =
+          await import('../execution/context.js')
+        const kept = applySummaryReplace(
+          Array.from({ length: 24 }, () => ({ role: 'user', content: long })),
+          summary
+        ).kept
+        const expected =
+          estimateTokens('You are a cat.') +
+          estimateTokens(buildSummaryBlockMessage(summary).content) +
+          kept.reduce((s: number, m: any) => s + estimateTokens(m.content) + 50, 0)
+        expect(stats.contextTokens).toBe(expected)
+      } finally {
+        if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+        else process.env.MAX_CONTEXT_TOKENS = savedMax
+      }
+    })
+
+    it('CONTEXT_WINDOW_STATS：SUMMARY_REPLACE_HISTORY=0 时不折叠，逐字等于逐条累加（开关口径对齐）', () => {
+      const savedMax = process.env.MAX_CONTEXT_TOKENS
+      const savedSwitch = process.env.SUMMARY_REPLACE_HISTORY
+      process.env.MAX_CONTEXT_TOKENS = '128000'
+      process.env.SUMMARY_REPLACE_HISTORY = '0'
+      try {
+        const db = getDb()
+        const long = '猫'.repeat(2500)
+        const insert = db.prepare(
+          `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+           VALUES (?, 'session-1', 'user', ?, '[]', ?)`
+        )
+        for (let i = 0; i < 24; i++) {
+          insert.run(`ctx-off-${i}`, long, `2026-08-01 00:02:${String(i).padStart(2, '0')}`)
+        }
+        // 库里有就绪块，但开关关闭 ⇒ join 必须忽略它，返回未折叠 raw
+        db.prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`).run(
+          JSON.stringify([
+            {
+              id: 'fold-off',
+              createdAt: '2026-08-01T00:00:00Z',
+              tokenCount: 100,
+              content: '历史摘要内容'.repeat(20),
+              coveredThrough: 24,
+            },
+          ])
+        )
+
+        socketHandlers.get(Events.JOIN_SESSION)![0]('session-1')
+
+        const statsCall = mockSocketEmit.mock.calls.find(
+          (c: any[]) => c[0] === Events.CONTEXT_WINDOW_STATS
+        )!
+        expect(statsCall).toBeDefined()
+        expect(statsCall[1].contextTokens).toBe(
+          estimateTokens('You are a cat.') + 24 * (estimateTokens(long) + 50)
+        )
+      } finally {
+        if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+        else process.env.MAX_CONTEXT_TOKENS = savedMax
+        if (savedSwitch === undefined) delete process.env.SUMMARY_REPLACE_HISTORY
+        else process.env.SUMMARY_REPLACE_HISTORY = savedSwitch
+      }
+    })
+
+    it('CONTEXT_WINDOW_STATS 无摘要时逐字等于旧逐条累加公式（回归门）', () => {
+      const savedMax = process.env.MAX_CONTEXT_TOKENS
+      process.env.MAX_CONTEXT_TOKENS = '128000'
+      try {
+        const db = getDb()
+        const long = '猫'.repeat(2500)
+        const insert = db.prepare(
+          `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+           VALUES (?, 'session-1', 'user', ?, '[]', ?)`
+        )
+        for (let i = 0; i < 24; i++) {
+          insert.run(`ctx-nosum-${i}`, long, `2026-08-01 00:01:${String(i).padStart(2, '0')}`)
+        }
+
+        socketHandlers.get(Events.JOIN_SESSION)![0]('session-1')
+
+        const statsCall = mockSocketEmit.mock.calls.find(
+          (c: any[]) => c[0] === Events.CONTEXT_WINDOW_STATS
+        )!
+        expect(statsCall).toBeDefined()
+        expect(statsCall[1].contextTokens).toBe(
+          estimateTokens('You are a cat.') + 24 * (estimateTokens(long) + 50)
+        )
+      } finally {
+        if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+        else process.env.MAX_CONTEXT_TOKENS = savedMax
+      }
     })
 
     it('SESSION_HISTORY 恢复带 segments（新消息时间序交错随历史重放）', () => {
@@ -5535,8 +5687,8 @@ describe('runAgentReply — 技能发现面注入（甲案）', () => {
   })
 })
 
-// ─── 运行时长心跳（headless 黑盒可观测性）────────────────
-// dsh 等 headless 适配器整轮不 yield chunk，前端「回复中」标签静止。心跳周期重发
+// ─── 运行时长心跳（首个 chunk 到达前的静默期 / 非流式路径 / A2A）────────────────
+// 首个 chunk 到达前、非流式路径与 A2A 触发时没有流式内容，前端「回复中」标签静止。心跳周期重发
 // MESSAGE_AGENT_STATUS（status 不变、startedAt 相同），前端显示「回复中 · 已 N 秒」。
 // 本块用 fake timer 推进（不真等 10s），钉死三条：流未结束重发且 startedAt 一致 /
 // 流完成不再发 / abort 路径 timer 清无泄漏。
@@ -6407,6 +6559,12 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
   /** 驱动一轮 runAgentReply，返回捕获 llmMessages 的 chatStream spy */
   async function runCompressReply(msgId: string): Promise<ReturnType<typeof vi.fn>> {
     const mod = await import('./socketio.js')
+    // 引擎是 createSocketIO 建立的模块单例（非模块顶层）。全量跑时前序 describe 已建好；
+    // 单跑本组（`-t` 过滤）时前序用例被 skip、引擎仍为 null → 按需自建，免顺序依赖。
+    if (!getExecutionEngine()) {
+      mod.__test_resetEngine()
+      mod.createSocketIO(createServer())
+    }
     const { getAgentState } = await import('../dispatch/index.js')
     const { getAdapterForAgent } = await import('../llm/registry.js')
     const { generateFullSummary } = await import('../handoff/index.js')
@@ -6453,6 +6611,9 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     tokenCount: number
     content: string
     coveredThrough: number
+    coveredToId?: string
+    coveredToAt?: string
+    coveredCount?: number
   }> {
     const row = getDb()
       .prepare('SELECT compressed_summaries FROM sessions WHERE id = ?')
@@ -6461,8 +6622,33 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     return JSON.parse(row.compressed_summaries)
   }
 
-  // 本 describe 挂在顶层 describe 之外——自建 DB（照顶层 beforeEach 模式），
-  // 不依赖顶层 socket 连接回调（executeAgentsSerial 只消费 mockIo）
+  /** generateFullSummary 新契约的返回形状（边界元数据由生成器给出） */
+  function genResult(summary: string, coveredToId = 'hist-boundary') {
+    return {
+      summary,
+      coveredToId,
+      coveredToAt: '2026-08-01T00:00:00.000Z',
+      coveredCount: 1,
+    }
+  }
+
+  /** 生成失败替身：空摘要 + 空边界（= 生成失败语义，消费侧按失败处理） */
+  const EMPTY_GEN = { summary: '', coveredToId: null, coveredToAt: null, coveredCount: 0 }
+
+  /**
+   * 复位摘要生成替身：`mockReset()` 会清掉实现在内的全部状态（含前序用例留下的
+   * 「永不 resolve」挂起实现），随后恢复默认空摘要。用例间必须复位——`clearAllMocks`
+   * 只清调用记录、不清实现，永挂 mock 会静默泄漏到后续用例（D-4 审查 P3-1）。
+   */
+  async function resetSummaryGenerator(): Promise<void> {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    vi.mocked(generateFullSummary).mockReset()
+    vi.mocked(generateFullSummary).mockResolvedValue(EMPTY_GEN)
+  }
+
+  // 本 describe 挂在顶层 describe 之外——自建 DB（照顶层 beforeEach 模式），也不依赖
+  // 顶层 connection 回调；但引擎是 createSocketIO 建立的模块单例，runCompressReply 内
+  // 按需自建（见该函数），否则单跑本组会拿到 null 引擎。
   beforeEach(() => {
     vi.clearAllMocks()
     socketHandlers.clear()
@@ -6488,7 +6674,8 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     process.env.SUMMARY_REPLACE_HISTORY = '1'
   })
 
-  afterEach(() => {
+  afterEach(async () => {
+    await resetSummaryGenerator()
     resetDb()
     if (savedMaxCtx === undefined) delete process.env.MAX_CONTEXT_TOKENS
     else process.env.MAX_CONTEXT_TOKENS = savedMaxCtx
@@ -6510,7 +6697,7 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
   it('验收8：0.60 预压缩异步——本轮无块、DB pending、回填后下一轮消费生效', async () => {
     const { generateFullSummary } = await import('../handoff/index.js')
     insertHistory(6) // ~8940 token → ratio 0.64 ∈ [0.60, 0.75) → 异步路径
-    let resolveGen!: (s: string) => void
+    let resolveGen!: (r: ReturnType<typeof genResult>) => void
     vi.mocked(generateFullSummary).mockReturnValue(new Promise((r) => (resolveGen = r)) as any)
 
     // 第一轮：异步触发，本轮不含摘要块，DB 落 pending（content 空）
@@ -6523,7 +6710,7 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(pending[0].content).toBe('') // pending 标志
 
     // 回填完成 → DB 有就绪块
-    resolveGen('async summary')
+    resolveGen(genResult('async summary'))
     await vi.waitFor(() => {
       expect(readCompressed()[0].content).toBe('async summary')
     })
@@ -6537,7 +6724,12 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     const systemCount = msgs2.filter((m) => m.role === 'system').length
     expect(msgs2.slice(0, systemCount).every((m) => m.role === 'system')).toBe(true)
     expect(msgs2[blockIdx]).toMatchObject({ role: 'user' })
-    expect(msgs2[blockIdx].content).toBe('[历史摘要（压缩）]\nasync summary')
+    expect(msgs2[blockIdx].content).toContain('[历史摘要（压缩）]')
+    expect(msgs2[blockIdx].content).toContain('async summary')
+    // 折叠声明在块内（会话标识 + 覆盖边界 + 回查工具）
+    expect(msgs2[blockIdx].content).toContain('会话标识：session-1')
+    expect(msgs2[blockIdx].content).toContain('折叠范围')
+    expect(msgs2[blockIdx].content).toContain('query_session_messages')
     // 第二轮消费不重新生成
     expect(generateFullSummary).toHaveBeenCalledTimes(1)
   })
@@ -6545,7 +6737,7 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
   it('验收9：覆盖间隙触发重新生成——消费复用后块覆盖点之外新增超窗口容量 → 新块并入中间段', async () => {
     const { generateFullSummary } = await import('../handoff/index.js')
     insertHistory(6) // 第一轮：异步触发
-    let resolveGen!: (s: string) => void
+    let resolveGen!: (r: ReturnType<typeof genResult>) => void
     vi.mocked(generateFullSummary).mockImplementationOnce(
       () => new Promise((r) => (resolveGen = r)) as any
     )
@@ -6553,19 +6745,28 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(
       chatStream1.mock.calls[0][0].some((m: any) => m.content?.includes('[历史摘要（压缩）]'))
     ).toBe(false)
-    resolveGen('summary-1')
+    resolveGen(genResult('summary-1', 'hist-gap-1'))
     await vi.waitFor(() => {
       expect(readCompressed()[0].content).toBe('summary-1')
     })
     expect(readCompressed()[0].coveredThrough).toBe(7) // 生成时点消息数（6 hist + trigger）
+    // 新契约边界元数据随生成结果落库
+    expect(readCompressed()[0].coveredToId).toBe('hist-gap-1')
+    expect(readCompressed()[0].coveredToAt).toBe('2026-08-01T00:00:00.000Z')
+    expect(readCompressed()[0].coveredCount).toBe(1)
 
     // 第二轮：新增 6 hist + 1 trigger（共 7 条 ≤ 9）→ 无间隙消费复用，零生成
-    vi.mocked(generateFullSummary).mockResolvedValueOnce('summary-2') // 供第三轮使用
+    vi.mocked(generateFullSummary).mockResolvedValueOnce(genResult('summary-2', 'hist-gap-2')) // 供第三轮使用
     insertHistory(6)
     const chatStream2 = await runCompressReply('msg-gap-2')
     expect(generateFullSummary).toHaveBeenCalledTimes(1)
     expect(
-      lastMessages(chatStream2).some((m: any) => m.content === '[历史摘要（压缩）]\nsummary-1')
+      lastMessages(chatStream2).some(
+        (m: any) =>
+          typeof m.content === 'string' &&
+          m.content.startsWith('[历史摘要（压缩）]') &&
+          m.content.includes('summary-1')
+      )
     ).toBe(true)
 
     // 第三轮：新增 12 hist + 1 trigger（共 13 条 > 9）→ 覆盖间隙 → 同步重新生成新块（本轮生效）
@@ -6574,7 +6775,12 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(generateFullSummary).toHaveBeenCalledTimes(2)
     expect(generateFullSummary).toHaveBeenLastCalledWith('session-1', 2000)
     expect(
-      lastMessages(chatStream3).some((m: any) => m.content === '[历史摘要（压缩）]\nsummary-2')
+      lastMessages(chatStream3).some(
+        (m: any) =>
+          typeof m.content === 'string' &&
+          m.content.startsWith('[历史摘要（压缩）]') &&
+          m.content.includes('summary-2')
+      )
     ).toBe(true)
     const entries = readCompressed()
     expect(entries).toHaveLength(2)
@@ -6588,8 +6794,8 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     process.env.MAX_CONTEXT_TOKENS = '34000' // 0.60 阈值 20400、0.75 阈值 25500
     try {
       insertHistory(14) // 15 条 ≈ 20910（实测）→ ratio 0.615 ∈ [0.60, 0.75) → 异步
-      let resolveA!: (s: string) => void
-      let resolveB!: (s: string) => void
+      let resolveA!: (r: ReturnType<typeof genResult>) => void
+      let resolveB!: (r: ReturnType<typeof genResult>) => void
       vi.mocked(generateFullSummary)
         .mockImplementationOnce(() => new Promise((r) => (resolveA = r)) as any)
         .mockImplementationOnce(() => new Promise((r) => (resolveB = r)) as any)
@@ -6607,11 +6813,11 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
       expect(entries[0].id).not.toBe(entries[1].id) // 唯一 id
 
       // B 先完成回填 → 只动 B 的条目；A 后完成 → 只动 A 的条目（逆序 resolve 验证不错位）
-      resolveB('summary-B')
+      resolveB(genResult('summary-B'))
       await vi.waitFor(() => {
         expect(readCompressed()[1].content).toBe('summary-B')
       })
-      resolveA('summary-A')
+      resolveA(genResult('summary-A'))
       await vi.waitFor(() => {
         expect(readCompressed()[0].content).toBe('summary-A')
       })
@@ -6637,12 +6843,19 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
            VALUES (?, 'session-1', 'user', ?, '["店长"]', ?)`
         )
         .run('msg-huge', HUGE, '2026-08-01 00:01:00') // 晚于 trigger（00:00:59）→ 最新消息
-      vi.mocked(generateFullSummary).mockResolvedValue('huge summary')
+      vi.mocked(generateFullSummary).mockResolvedValue(genResult('huge summary'))
 
       const chatStream = await runCompressReply('msg-huge-trigger')
       const msgs = lastMessages(chatStream)
       // 同步生成路径：块存在
-      expect(msgs.some((m: any) => m.content === '[历史摘要（压缩）]\nhuge summary')).toBe(true)
+      expect(
+        msgs.some(
+          (m: any) =>
+            typeof m.content === 'string' &&
+            m.content.startsWith('[历史摘要（压缩）]') &&
+            m.content.includes('huge summary')
+        )
+      ).toBe(true)
       // 超长最新消息仍保留（kept 非空，不被 break 清空后丢失；user 消息有观众标签包装，用 includes）
       expect(msgs.some((m: any) => typeof m.content === 'string' && m.content.includes(HUGE))).toBe(
         true
@@ -6656,13 +6869,16 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
   it('验收2：0.75 强制同步压缩——本轮生效，旧消息被块替换（保留最近 10 条）', async () => {
     const { generateFullSummary } = await import('../handoff/index.js')
     insertHistory(11) // ~16400 token → ratio 1.17 > 0.75 → 同步路径
-    vi.mocked(generateFullSummary).mockResolvedValue('sync summary')
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('sync summary', 'hist-sync'))
 
     const chatStream = await runCompressReply('msg-sync')
     const msgs = lastMessages(chatStream)
     const blockIdx = msgs.findIndex((m) => m.content?.startsWith('[历史摘要（压缩）]'))
     expect(blockIdx).toBeGreaterThan(0)
-    expect(msgs[blockIdx].content).toBe('[历史摘要（压缩）]\nsync summary')
+    expect(msgs[blockIdx].content).toContain('[历史摘要（压缩）]')
+    expect(msgs[blockIdx].content).toContain('sync summary')
+    expect(msgs[blockIdx].content).toContain('会话标识：session-1')
+    expect(msgs[blockIdx].content).toContain('#hist-sync')
     // 历史 11 条 + 触发 1 条 = 12 条 → 保留最近 10 条（最旧 2 条被替换）
     const userMsgs = msgs.filter((m) => m.role === 'user')
     expect(userMsgs).toHaveLength(1 + 10)
@@ -6673,6 +6889,10 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(entries).toHaveLength(1)
     expect(entries[0].content).toBe('sync summary')
     expect(entries[0].tokenCount).toBeGreaterThan(0)
+    // 生成器给出的边界元数据原样落库（reply 侧只搬运，不另取）
+    expect(entries[0].coveredToId).toBe('hist-sync')
+    expect(entries[0].coveredToAt).toBe('2026-08-01T00:00:00.000Z')
+    expect(entries[0].coveredCount).toBe(1)
   })
 
   it('验收3：顺序钉死——先压缩后截断（替换后仍超预算才走截断）', async () => {
@@ -6680,7 +6900,7 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     // 预算收紧：MAX_CONTEXT=12000 → 预算 11760；压缩后 = 块 + 保留 10 条仍超预算 → 截断仍出手
     process.env.MAX_CONTEXT_TOKENS = '12000'
     insertHistory(12) // ~17880 token → ratio 1.49 > 0.75 → 同步压缩
-    vi.mocked(generateFullSummary).mockResolvedValue('budget summary')
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('budget summary'))
 
     const chatStream = await runCompressReply('msg-budget')
     const msgs = lastMessages(chatStream)
@@ -6701,15 +6921,58 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     // 正常出回复（chatStream 被调用）且无摘要块
     const msgs = lastMessages(chatStream)
     expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(false)
+    // 失败 + 确实发生截断 → 注入降级标记（含截断条数与回查工具）
+    const degraded = msgs.find((m) => m.content?.includes('[历史折叠（降级）]'))
+    expect(degraded).toBeDefined()
+    expect(degraded!.content).toContain('query_session_messages')
+    expect(degraded!.content).toMatch(/截断 \d+ 条/)
     // DB 残留 pending 条目（空 content，读取侧跳过）
     expect(readCompressed()).toHaveLength(1)
     expect(readCompressed()[0].content).toBe('')
   })
 
-  it('验收5：达上限（SUMMARY_COMPRESS_LIMIT）后不再生成新块，走既有截断/handoff', async () => {
+  it('A2b 降级：生成返回空摘要（mock）+ 超预算 → 注入 [历史折叠（降级）]', async () => {
+    // mock 边界：本文件顶层 `vi.mock('../handoff/index.js')` 把 generateFullSummary 整个替身化，
+    // 这里显式把替身钉成「空摘要」= 生成失败语义。因此本用例**测不到**「SUMMARY_API_KEY 为空」
+    // 这条真实 no-key 路径——置空 env 对该替身无效。真实 no-key 路径由
+    // handoff/index.test.ts「无 API key → 空摘要 + 空边界」覆盖。
     const { generateFullSummary } = await import('../handoff/index.js')
+    vi.mocked(generateFullSummary).mockResolvedValue(EMPTY_GEN)
+    insertHistory(11) // ~16400 token > 预算 13720（MAX=14000）→ 确实发生截断
+    const chatStream = await runCompressReply('msg-nokey-trunc')
+    const msgs = lastMessages(chatStream)
+    expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(false)
+    const degraded = msgs.find((m) => m.content?.includes('[历史折叠（降级）]'))
+    expect(degraded).toBeDefined()
+    expect(degraded!.content).toContain('query_session_messages')
+    expect(degraded!.content).toMatch(/截断 \d+ 条/)
+  })
+
+  it('A2b 不假报：摘要失败但未发生截断 → 不含降级标记', async () => {
+    // mock 边界同上：显式钉成空摘要（= 失败语义），不走真实 no-key；置空 SUMMARY_API_KEY
+    // 对顶层替身无效，故不设该 env（真实 no-key 见 handoff/index.test.ts）。
+    const { generateFullSummary } = await import('../handoff/index.js')
+    vi.mocked(generateFullSummary).mockResolvedValue(EMPTY_GEN)
+    const savedMax = process.env.MAX_CONTEXT_TOKENS
+    // 16,400 token：ratio 0.82 ≥ 0.75 走同步生成（失败），但 < 预算 19,600 → 不截断
+    process.env.MAX_CONTEXT_TOKENS = '20000'
+    try {
+      insertHistory(11)
+      const chatStream = await runCompressReply('msg-nokey-notrunc')
+      const msgs = lastMessages(chatStream)
+      expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(false)
+      expect(msgs.some((m) => m.content?.includes('[历史折叠（降级）]'))).toBe(false)
+    } finally {
+      if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+      else process.env.MAX_CONTEXT_TOKENS = savedMax
+    }
+  })
+
+  it('验收5：达保留上限仍继续折叠（不再因累计生成次数停压）→ 新块生成、末条最新', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    // 保留上限 2 条：预置 2 条就绪块 = 已达上限。旧实现（readyCount < compressLimit）
+    // 会在这里整段跳过压缩分支——本用例就是那个 gate 的回归门。
     process.env.SUMMARY_COMPRESS_LIMIT = '2'
-    // 预置 2 条 ready 条目（已达上限）
     getDb()
       .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
       .run(
@@ -6718,19 +6981,288 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
           { createdAt: '2026-08-01T00:00:01Z', tokenCount: 10, content: 's2' },
         ])
       )
-    insertHistory(11)
-    vi.mocked(generateFullSummary).mockResolvedValue('should not be used')
+    insertHistory(11) // ratio 1.17 ≥ 0.75 + 无 coveredThrough ⇒ 覆盖间隙为真 → 同步重生成
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('rollover summary'))
 
     const chatStream = await runCompressReply('msg-limit')
+    // 判别力核心：达到保留上限仍必须生成（旧 gate 下这里是 0 次）
+    expect(generateFullSummary).toHaveBeenCalled()
+    const msgs = lastMessages(chatStream)
+    expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(true)
+    expect(msgs.some((m) => m.content?.includes('rollover summary'))).toBe(true)
+    // 有界：预置 2 条 + 新增 1 条 → 裁回 2 条，末条是新摘要（最旧一块被丢）
+    const entries = readCompressed()
+    expect(entries.length).toBeLessThanOrEqual(2)
+    expect(entries[entries.length - 1].content).toBe('rollover summary')
+    // P3-4：观测日志按**裁剪后**重新计数——trim 已丢最旧一块，`readyCount + 1` 会高报成 3
+    const syncLog = logInfo.mock.calls.find(([msg]) => msg === 'summary replace: sync generated')
+    expect(syncLog).toBeDefined()
+    expect((syncLog![1] as { totalCompressed: number }).totalCompressed).toBeLessThanOrEqual(2)
+    // 注：本用例 MAX_CONTEXT=14000，压缩后（块 + 最近 10 条）仍超预算，
+    // 会走「真实 prompt 超预算」兜底交接——那是保留的异常兜底，不属于本用例断言面。
+    // 「不交接」的判别力在下一组 90% 阈值用例里（MAX=40000，压缩后回落）。
+  })
+
+  it('pending 被后续 append 裁掉后回填 → false + warn，不谎报 completed', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    const savedMax = process.env.MAX_CONTEXT_TOKENS
+    process.env.MAX_CONTEXT_TOKENS = '34000' // 0.60 阈值 20400、0.75 阈值 25500
+    process.env.SUMMARY_COMPRESS_LIMIT = '1' // keep=1：第二轮 append 把第一轮的 pending 裁掉
+    try {
+      insertHistory(14) // ratio ≈ 0.615 ∈ [0.60, 0.75) → 异步
+      let resolveA!: (r: ReturnType<typeof genResult>) => void
+      let resolveB!: (r: ReturnType<typeof genResult>) => void
+      vi.mocked(generateFullSummary)
+        .mockImplementationOnce(() => new Promise((r) => (resolveA = r)) as any)
+        .mockImplementationOnce(() => new Promise((r) => (resolveB = r)) as any)
+
+      await runCompressReply('msg-trim-pending-1')
+      insertHistory(1) // ratio ≈ 0.70，仍异步
+      await runCompressReply('msg-trim-pending-2')
+
+      const pending = readCompressed()
+      expect(pending).toHaveLength(1) // A 的 pending 已被 B 的 append + trim 裁掉
+      expect(pending[0].content).toBe('')
+
+      // A 回填：entryId 已不在数组 → update false → 必须 warn，不能打 completed
+      resolveA(genResult('summary-A'))
+      await vi.waitFor(() => {
+        expect(logWarn).toHaveBeenCalledWith(
+          'summary replace async skipped (pending not persisted: trimmed or write failed)',
+          expect.anything()
+        )
+      })
+
+      // B 回填：条目仍在 → true → completed（全程唯一一次）
+      resolveB(genResult('summary-B'))
+      await vi.waitFor(() => {
+        expect(readCompressed()[0].content).toBe('summary-B')
+      })
+      expect(
+        logInfo.mock.calls.filter(([msg]) => msg === 'summary replace async completed')
+      ).toHaveLength(1)
+    } finally {
+      if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+      else process.env.MAX_CONTEXT_TOKENS = savedMax
+    }
+  })
+
+  it('达保留上限且无覆盖间隙 → 只消费既有块，零生成', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    process.env.SUMMARY_COMPRESS_LIMIT = '2'
+    // 预置 **keep 条**（2 条）= 真正到达保留上限。只预置 1 条时旧 gate
+    // `readyCount < compressLimit` 仍为真，用例测不到「达上限仍消费」——D-3 审查 P3-1。
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          {
+            id: 'consume-1',
+            createdAt: '2026-08-01T00:00:00Z',
+            tokenCount: 10,
+            content: 'ready summary 1',
+            // 远大于当前消息数 ⇒ 覆盖间隙为假 ⇒ 消费分支（零 LLM 调用）
+            coveredThrough: 9999,
+          },
+          {
+            id: 'consume-2',
+            createdAt: '2026-08-01T00:00:01Z',
+            tokenCount: 10,
+            content: 'ready summary 2',
+            coveredThrough: 9999,
+          },
+        ])
+      )
+    insertHistory(11)
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('should not be used'))
+
+    const chatStream = await runCompressReply('msg-consume')
+    // 判别力：旧 gate（readyCount < compressLimit）下 2 < 2 为假 → 整段压缩被跳过、
+    // 摘要块根本不会进 prompt，下一行断言即红。
     expect(generateFullSummary).not.toHaveBeenCalled()
     const msgs = lastMessages(chatStream)
-    expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(false)
+    expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(true)
+    expect(msgs.some((m) => m.content?.includes('ready summary 2'))).toBe(true)
+    // 消费路径不 append → 数组保持 2 条，不超上限
+    expect(readCompressed()).toHaveLength(2)
+  })
+
+  it('异步路径（0.60–0.75）也裁到保留上限，末尾是本轮新 pending', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    process.env.SUMMARY_COMPRESS_LIMIT = '2'
+    // 异步分支只在 ready == null 时可达：就绪块非空时，无间隙走消费、有间隙走同步生成。
+    // 因此用 2 条 **pending** 预置到保留上限（pending 也是数组条目、同样占保留位）。
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          {
+            id: 'pend-old-1',
+            createdAt: '2026-08-01T00:00:00Z',
+            tokenCount: 0,
+            content: '',
+            coveredThrough: 1,
+          },
+          {
+            id: 'pend-old-2',
+            createdAt: '2026-08-01T00:00:01Z',
+            tokenCount: 0,
+            content: '',
+            coveredThrough: 1,
+          },
+        ])
+      )
+    insertHistory(6) // ratio ≈ 0.64 ∈ [0.60, 0.75) → 异步分支
+    // 生成挂起，让本轮 pending 留在数组里供断言
+    vi.mocked(generateFullSummary).mockReturnValue(new Promise(() => {}) as any)
+
+    await runCompressReply('msg-async-trim')
+
+    const entries = readCompressed()
+    // 判别力：只删异步路径的 trimCompressedSummaries → 这里变 3 条（2 预置 + 1 新 pending）
+    expect(entries.length).toBeLessThanOrEqual(2)
+    expect(entries[entries.length - 1].id).not.toBe('pend-old-1')
+    expect(entries[entries.length - 1].id).not.toBe('pend-old-2')
+    expect(entries[entries.length - 1].content).toBe('')
+  })
+
+  it('SUMMARY_COMPRESS_LIMIT=0 → 下限 1（不被 || 3 吃成 3）', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    // 预置 2 条就绪块 + coveredThrough=1 → 覆盖间隙为真 → 强制同步生成（本轮 append + trim）
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          {
+            id: 'l0-1',
+            createdAt: '2026-08-01T00:00:00Z',
+            tokenCount: 10,
+            content: 's1',
+            coveredThrough: 1,
+          },
+          {
+            id: 'l0-2',
+            createdAt: '2026-08-01T00:00:01Z',
+            tokenCount: 10,
+            content: 's2',
+            coveredThrough: 1,
+          },
+        ])
+      )
+    process.env.SUMMARY_COMPRESS_LIMIT = '0'
+    insertHistory(11)
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('limit-zero summary'))
+
+    await runCompressReply('msg-limit-zero')
+
+    // 0 → 1：2 预置 + 本轮 append → 裁到 1 条（旧 `|| 3` 会裁到 3、留下 3 条）
+    expect(readCompressed()).toHaveLength(1)
+    expect(readCompressed()[0].content).toBe('limit-zero summary')
+  })
+
+  it('SUMMARY_COMPRESS_LIMIT=-5 → 下限 1', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          {
+            id: 'ln-1',
+            createdAt: '2026-08-01T00:00:00Z',
+            tokenCount: 10,
+            content: 's1',
+            coveredThrough: 1,
+          },
+          {
+            id: 'ln-2',
+            createdAt: '2026-08-01T00:00:01Z',
+            tokenCount: 10,
+            content: 's2',
+            coveredThrough: 1,
+          },
+        ])
+      )
+    process.env.SUMMARY_COMPRESS_LIMIT = '-5'
+    insertHistory(11)
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('negative summary'))
+
+    await runCompressReply('msg-limit-negative')
+
+    expect(readCompressed()).toHaveLength(1)
+    expect(readCompressed()[0].content).toBe('negative summary')
+  })
+
+  it('SUMMARY_COMPRESS_LIMIT=abc → 回落默认 3', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          {
+            id: 'la-1',
+            createdAt: '2026-08-01T00:00:00Z',
+            tokenCount: 10,
+            content: 's1',
+            coveredThrough: 1,
+          },
+          {
+            id: 'la-2',
+            createdAt: '2026-08-01T00:00:01Z',
+            tokenCount: 10,
+            content: 's2',
+            coveredThrough: 1,
+          },
+        ])
+      )
+    process.env.SUMMARY_COMPRESS_LIMIT = 'abc'
+    insertHistory(11)
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('fallback summary'))
+
+    await runCompressReply('msg-limit-abc')
+
+    // 3 条上限：2 预置 + 本轮 append = 3，不裁
+    expect(readCompressed()).toHaveLength(3)
+    expect(readCompressed()[2].content).toBe('fallback summary')
+  })
+
+  it('折叠续命 ⇒ 压缩后 token 回落，90% 交接不再触发（performHandoff 不被调用）', async () => {
+    const { generateFullSummary, performHandoff, shouldHandoff } =
+      await import('../handoff/index.js')
+    const savedMax = process.env.MAX_CONTEXT_TOKENS
+    // 60 条 LONG_MSG ≈ 89k token（raw 远超 90%），压缩后 = 保留最近 10 条 ≈ 14.9k
+    process.env.MAX_CONTEXT_TOKENS = '40000' // 90% = 36000
+    process.env.SUMMARY_COMPRESS_LIMIT = '2'
+    getDb()
+      .prepare(`UPDATE sessions SET compressed_summaries = ? WHERE id = 'session-1'`)
+      .run(
+        JSON.stringify([
+          { createdAt: '2026-08-01T00:00:00Z', tokenCount: 10, content: 's1' },
+          { createdAt: '2026-08-01T00:00:01Z', tokenCount: 10, content: 's2' },
+        ])
+      )
+    // 顶层替身默认 () => false（等于永不交接，判不出差异）——这里换成真实的 90% 阈值表达式
+    vi.mocked(shouldHandoff).mockImplementation((t: number) => t >= 40000 * 0.9)
+    try {
+      insertHistory(60)
+      vi.mocked(generateFullSummary).mockResolvedValue(genResult('rollover summary'))
+
+      const chatStream = await runCompressReply('msg-renewal')
+      expect(generateFullSummary).toHaveBeenCalled()
+      const msgs = lastMessages(chatStream)
+      expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(true)
+      // 判别力：raw > 90% 且压缩后 < 90%，仍未交接
+      expect(performHandoff).not.toHaveBeenCalled()
+    } finally {
+      vi.mocked(shouldHandoff).mockImplementation(() => false)
+      if (savedMax === undefined) delete process.env.MAX_CONTEXT_TOKENS
+      else process.env.MAX_CONTEXT_TOKENS = savedMax
+    }
   })
 
   it('验收6：摘要块不落 messages 表；sessions.compressed_summaries 正确 append', async () => {
     const { generateFullSummary } = await import('../handoff/index.js')
     insertHistory(11)
-    vi.mocked(generateFullSummary).mockResolvedValue('no-db summary')
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('no-db summary'))
 
     await runCompressReply('msg-nodb')
     // messages 表无任何 [历史摘要 行
@@ -6756,7 +7288,7 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
       return `${prompt}\n\n【对话历史摘要】\nRUNNING_SUMMARY_TEXT\n\n请基于以上摘要理解对话上下文，继续与用户交流。`
     })
     insertHistory(11)
-    vi.mocked(generateFullSummary).mockResolvedValue('parallel summary')
+    vi.mocked(generateFullSummary).mockResolvedValue(genResult('parallel summary'))
 
     const chatStream = await runCompressReply('msg-parallel')
     const msgs = lastMessages(chatStream)
@@ -6765,7 +7297,8 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(msgs[0].content).toContain('【对话历史摘要】')
     // user 段第一条 = 摘要块（互不干扰：块独立于 system 注入）
     const firstUserIdx = msgs.findIndex((m) => m.role === 'user')
-    expect(msgs[firstUserIdx].content).toBe('[历史摘要（压缩）]\nparallel summary')
+    expect(msgs[firstUserIdx].content).toContain('[历史摘要（压缩）]')
+    expect(msgs[firstUserIdx].content).toContain('parallel summary')
   })
 
   it('开关关闭（SUMMARY_REPLACE_HISTORY=0）→ 走既有截断，生成器不被调用', async () => {
@@ -6776,5 +7309,17 @@ describe('摘要替代压缩 — SUMMARY_REPLACE_HISTORY', () => {
     expect(generateFullSummary).not.toHaveBeenCalled()
     const msgs = lastMessages(chatStream)
     expect(msgs.some((m) => m.content?.includes('[历史摘要（压缩）]'))).toBe(false)
+  })
+
+  it('resetSummaryGenerator 清掉永挂实现，恢复默认空摘要（防 mock 泄漏）', async () => {
+    const { generateFullSummary } = await import('../handoff/index.js')
+    // 永挂实现：若复位无效，下面的 race 会走超时分支（变异 = 复位函数体改空 → 本用例红）
+    vi.mocked(generateFullSummary).mockReturnValue(new Promise(() => {}) as any)
+    await resetSummaryGenerator()
+    const settled = await Promise.race([
+      generateFullSummary('session-1', 2000),
+      new Promise((r) => setTimeout(() => r('TIMEOUT'), 100)),
+    ])
+    expect(settled).toEqual(EMPTY_GEN)
   })
 })

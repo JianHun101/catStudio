@@ -86,6 +86,10 @@ const BASELINE_SHAPE_DIVERGENCE = new Set<string>([
   'table:episode_attributions',
   'table:review_verdicts',
   'table:review_parse_failures',
+  // 票 TR-1：retrieval_events / spans 重建（仅 `execution_id` 补 FK，列/索引原样）
+  // ——FK 子句进了 `sqlite_master` 原文，文本必然与冻结基准分叉，形状单列在 TR-1 用例组。
+  'table:retrieval_events',
+  'table:spans',
 ])
 
 /** 台账全量（name → note） */
@@ -123,14 +127,25 @@ function makeOldDb(): Database.Database {
  *
  * 为什么需要单独一个：`createTestDb()` 给的是**当前**全量结构，而真实老库只有**台账上船
  * 那一刻**的结构——台账之后追加的物体它一概没有。票 2 之前追加区只有 `CREATE INDEX
- * IF NOT EXISTS`，这个虚构看不出来（真执行也只是 no-op）；票 7 的 `archived_at` 是追加区里
- * 唯一的**加列**条目，虚构当场显形：夹具「已有该列」⇒ 探针如实报「效果已成立」⇒ 跳过执行。
- * 要测「追加条目在老库上真执行」，夹具就得真的是老库。
+ * IF NOT EXISTS`，这个虚构看不出来（真执行也只是 no-op）；票 7 的 `archived_at`、T1 的
+ * `session_groups` / 两列 / 四条索引都是追加区产物，虚构当场显形：夹具「已有这些物体」⇒
+ * 结构探针如实报「效果已成立」⇒ 跳过执行。要测「追加条目在老库上真执行」，夹具就得真的是
+ * 老库。
  */
 function makePreLedgerDb(): Database.Database {
   const db = makeOldDb()
+  // 退回「台账上船那一刻」：票 7 的归档列/索引与 T1 的分组结构都不存在。
+  // T1 条目带结构探针；不把这些物体摘干净，探针会如实报「效果已成立」→ 跳过执行，
+  // 于是测的是「探针跳过一个已齐库」，不是「追加条目在老库上真执行」。
   db.exec('DROP INDEX IF EXISTS idx_sessions_active')
+  db.exec('DROP INDEX IF EXISTS idx_sessions_group')
+  db.exec('DROP INDEX IF EXISTS idx_sessions_live')
+  db.exec('DROP INDEX IF EXISTS idx_sessions_trash')
+  db.exec('DROP INDEX IF EXISTS ux_session_groups_name_live')
+  db.exec('ALTER TABLE sessions DROP COLUMN group_id')
+  db.exec('ALTER TABLE sessions DROP COLUMN deleted_at')
   db.exec('ALTER TABLE sessions DROP COLUMN archived_at')
+  db.exec('DROP TABLE IF EXISTS session_groups')
   return db
 }
 
@@ -175,36 +190,38 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       expect(actual).toHaveLength(BASELINE.length)
     })
 
-    it('空库跑完整 initDb → 基线 47 件之上追加区净增 7 件，且两列索引已升成三列', () => {
+    it('空库跑完整 initDb → 基线 47 件之上追加区净增 12 件，且两列索引已升成三列', () => {
       setDb(makeFreshDb())
       initDb()
 
       const actual = dumpSchema(getDb())
       const baselineKeys = new Set(BASELINE.map((r) => `${r.type}:${r.name}`))
       const added = actual.filter((r) => !baselineKeys.has(`${r.type}:${r.name}`))
-      // 穷举清单（票 2 + 票 7 追加区迁移的净产出）：
+      // 穷举清单（票 2 + 票 7 + J1 + T2 + A + T1 追加区迁移的净产出）：
       //   - `idx_messages_session` 是**同名升级**（DROP 旧两列 + 建新三列）⇒ 物体数不变、定义变；
       //   - 票 5 的 `messages` 重建是**同名重建** ⇒ 物体数不变（形状变）；
       //   - fix-forward 条目对已齐件的库是 14 个 `IF NOT EXISTS` no-op ⇒ 零产出
       //     （该条**不挂探针**，走的是「真执行 no-op」，见 `migrations.ts` 该条上方注释）；
       //   - 票 7 的 `sessions archived_at` 是加列 ⇒ `sqlite_master` 里**不产生物体**（列不是物体）；
-      //   - 其余三条索引各 +1；
-      //   - 票 J1 的 `human_labels` 是**新表** ⇒ +1 张表（表带 UNIQUE(message_id) 会在
-      //     `sqlite_master` 里生成一条 `sqlite_autoindex_*` 索引行——`dumpSchema` 按
-      //     `name NOT LIKE 'sqlite_%'` 过滤，自动索引名恰好命中该前缀，故不计入）。
-      //   - 票 T2 的 `context_decisions` / `prompt_snapshots` 是**两张新表** + 一条新索引
-      //     ⇒ +3 件（`prompt_snapshots` 的复合主键同样只生 `sqlite_autoindex_*`，不计入；
-      //     `context_decisions` 是 `INTEGER PRIMARY KEY AUTOINCREMENT`，不生成自动索引）。
+      //   - 票 J1 的 `human_labels` 是**新表** ⇒ +1 张表；票 T2 的 `context_decisions` /
+      //     `prompt_snapshots` 是两张新表 + 一条新索引 ⇒ +3；票 A 的 `server_boots` ⇒ +1；
+      //   - T1（分组两轴）净增 5 件：`session_groups` 表 + 3 条会话索引 + 1 条组名部分唯一索引；
+      //     同时 **DROP `idx_sessions_active`** ⇒ 净增 = 5 − 1 = 4。合计 8 → 12。
       // 将来往追加区加迁移**必须来改这里**——否则新物体静默出现，没人知道结构被谁改了。
       // 次序 = `dumpSchema` 的 `ORDER BY type, name`（`'index' < 'table'` ⇒ 索引段在前）
       expect(added.map((r) => `${r.type}:${r.name}`)).toEqual([
         'index:idx_context_decisions_execution',
         'index:idx_execution_logs_session_started',
         'index:idx_execution_logs_status',
-        'index:idx_sessions_active',
+        'index:idx_sessions_group',
+        'index:idx_sessions_live',
+        'index:idx_sessions_trash',
+        'index:ux_session_groups_name_live',
         'table:context_decisions',
         'table:human_labels',
         'table:prompt_snapshots',
+        'table:server_boots',
+        'table:session_groups',
       ])
       // 「升级」的判据是定义本身：末列 `id` 是游标 tie-break，两列版里没有
       expect(actual.find((r) => r.name === 'idx_messages_session')?.sql).toContain(
@@ -252,7 +269,7 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       //
       // **形态放宽（2026-09-20，票 J1）**：原为 `/^T\d+$/`，只认 db-schema-governance
       // 那一族的 `T<n>`。但本字段的语义是「这条迁移属于**哪张票**」，不是「属于 T 族」——
-      // 票 J1（`docs/run/eval-system/J1-judge-credibility-standing-loop.md`）是它的第一张
+      // 票 J1（见 `docs/plans/eval-system.md` §7 判官与人的可信度）是它的第一张
       // 非 T 族迁移。把它硬编成 `'T8'` 是**假话**：T 族是 db-schema-governance 的编号空间，
       // 占一个号会与将来那张真票撞名。故放宽为「大写字母（可带连字符）+ 数字」——
       // 覆盖面 = 仓内真实出现过的票号形态（`T6` / `J1` / `OQ-6` / `R9` / `C1` / `F1`）。
@@ -285,10 +302,15 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
     // 追加区的探针是**另一类**：不是静默失败型，而是「无 IF NOT EXISTS 的加列」——库里已有
     // 该列但台账无记录时，它会永久拒启（`duplicate column name`），探针把这条路径收敛成
     // 「跳过 + 登记」。清单单列一份，别与基线那 3 条混成一锅。
-    it('追加区探针清单 = 1 条（票 7 加列条目），与基线三类失败形态不同', () => {
+    // T1（分组两轴）里有两条 ADD COLUMN + 建表/换索引，探针判「整条效果是否已齐」；它与
+    // 票 7 同属「加列形状」，不是静默失败型。
+    it('追加区探针清单 = 2 条（票 7 加列 + T1 分组结构），与基线三类失败形态不同', () => {
       expect(
         MIGRATIONS.filter((m) => m.verify !== undefined && m.baseline !== true).map((m) => m.name)
-      ).toEqual(['sessions archived_at 列（归档 = 用户态删除）'])
+      ).toEqual([
+        'sessions archived_at 列（归档 = 用户态删除）',
+        'session_groups 表 + sessions.group_id/deleted_at + 活跃索引替换（T1 分组两轴）',
+      ])
     })
 
     it('量纲校正条目正文 = 导出序列按序拼接（测试判据面 = 生产导出，改序即改被测对象）', () => {
@@ -499,16 +521,26 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
     const repairEntry = MIGRATIONS.find((m) => m.name === REPAIR_NAME) as Migration
 
     /**
-     * 追加区在**齐件库**上的净增物体数（票 2 起 = 7：`idx_execution_logs_session_started` /
-     * `idx_execution_logs_status` / 票 7 的 `idx_sessions_active` / 票 J1 新增的
-     * `human_labels` 表 / 票 T2 的 `context_decisions` 表 +
-     * `idx_context_decisions_execution` 索引 + `prompt_snapshots` 表；
-     * `idx_messages_session` 是同名升级 ⇒ 物体数不变，票 5 的 `messages` 重建同理，
-     * 票 7 的加列不是物体）。
-     * 追加区的**权威清单**在「验收 1 · 空库跑完整 initDb → 净增 7 件」那条穷举用例里；
+     * 追加区在**齐件库**上的净增物体数（票 2 起逐票累加，T1 后 = 12）：
+     * `idx_context_decisions_execution` / `idx_execution_logs_session_started` /
+     * `idx_execution_logs_status` / T1 的 `idx_sessions_group` / `idx_sessions_live` /
+     * `idx_sessions_trash` / `ux_session_groups_name_live`；表：`context_decisions` /
+     * `human_labels` / `prompt_snapshots` / `server_boots` / `session_groups`。
+     * `idx_sessions_active` 被 T1 DROP ⇒ 不计入；`idx_messages_session` 是同名升级 ⇒
+     * 物体数不变，票 5 的 `messages` 重建同理，票 7 的加列不是物体。
+     * 追加区的**权威清单**在「验收 1 · 空库跑完整 initDb → 净增 12 件」那条穷举用例里；
      * 这里只拿它把 ds猫 侧「齐件库 = 47 件」的旧读数换算到追加区上线后的口径。
      */
-    const APPENDED_NET_OBJECTS = 7
+    const APPENDED_NET_OBJECTS = 12
+
+    /**
+     * 「主库形态」夹具 = **T1 上船前**就停机的库：T1 的 5 件新物体（1 表 + 4 索引）不存在，
+     * 票 7 的 `idx_sessions_active` 仍在 ⇒ 相对基线的追加区净增 = 12 − 5 + 1 = 8。
+     * 为什么夹具必须停在 T1 之前：T1 的探针判「结构是否已齐」，已齐就跳过；而票 7 的
+     * 索引条目会 `CREATE INDEX IF NOT EXISTS` 把 T1 刚 DROP 的旧索引重新建回来——
+     * 一个「结构已新、台账被删」的虚构会留下旧索引，测出来的就不是真实老库升级路径。
+     */
+    const PRE_T1_APPENDED_NET_OBJECTS = 8
 
     /** 补建目标 = 5 表 + 9 索引，**顺序 = 建表依赖序**（FK 目标先建） */
     const EXPECTED_OBJECTS = [
@@ -533,12 +565,23 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
      * 主库形态的**因果造法**：段四/段五上船前就停机的库 = 那 14 条基线从未执行过。
      * 故直接从数组里摘掉这些条目跑一遍（而不是建好再 DROP——DROP 是「事后抹掉」，
      * 摘条目是「从未发生」，与真实来路同面），再摘掉台账（票 1 才有它）。
+     * T1 条目同样摘掉：主库形态也是 T1 上船前的库；留着它会与「结构已齐但台账无行」的
+     * 探针路径混在一起，测不出真实的升级链（见 `PRE_T1_APPENDED_NET_OBJECTS`）。
      */
     function makeMainDbLike(): Database.Database {
       const db = new Database(':memory:')
       db.pragma('foreign_keys = ON')
       sqliteVec.load(db)
-      const skip = new Set<string>([...MAIN_DB_REPAIR_ENTRY_NAMES, REPAIR_NAME])
+      const skip = new Set<string>([
+        ...MAIN_DB_REPAIR_ENTRY_NAMES,
+        REPAIR_NAME,
+        // 「主库形态」也是 T1 上船前的库：T1 条目从未发生（见 PRE_T1_APPENDED_NET_OBJECTS）
+        'session_groups 表 + sessions.group_id/deleted_at + 活跃索引替换（T1 分组两轴）',
+        // TR-1 也要摘：它的清孤儿条目假定 retrieval_events/spans 已存在（真实主库上由
+        // 紧随其前的补建条目先建回来）。本夹具故意让那 14 件从未发生，若把 TR-1 留在
+        // 里面，构造阶段就会撞 `no such table` —— 那是**夹具失真**，不是被测路径。
+        ...MIGRATIONS.filter((m) => m.ticket === 'TR-1').map((m) => m.name),
+      ])
       applyMigrations(
         db,
         MIGRATIONS.filter((m) => !skip.has(m.name))
@@ -564,9 +607,9 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
         db.prepare(`SELECT 1 FROM sqlite_master WHERE name = 'schema_migrations'`).get()
       ).toBeUndefined()
       // 存量面：其余结构在（47 − 14 = 33，实测主库读数即 33；追加区的净增物体另计，
-      // 见 `APPENDED_NET_OBJECTS`）
+      // 见 `PRE_T1_APPENDED_NET_OBJECTS`——夹具停在 T1 上船前，不是「当前全量」）
       expect(dumpSchema(db)).toHaveLength(
-        BASELINE.length - EXPECTED_OBJECTS.length + APPENDED_NET_OBJECTS
+        BASELINE.length - EXPECTED_OBJECTS.length + PRE_T1_APPENDED_NET_OBJECTS
       )
     })
 
@@ -1510,18 +1553,20 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       db.prepare(`SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?`).get(type, name) !==
       undefined
 
-    it('全新库：列与部分索引都建出来，台账两条 note 全空（走增量路径不是补登）', () => {
+    it('全新库：列建出来，旧活跃索引被 T1 退役、新活跃索引建出来；台账两条 note 全空', () => {
       setDb(makeFreshDb())
       initDb()
       const db = getDb()
       expect(hasColumn(db, 'sessions', 'archived_at')).toBe(true)
-      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(true)
+      // 票 7 的 `idx_sessions_active` 被 T1 的 `idx_sessions_live` 取代（ADR 0016 D6）
+      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(false)
+      expect(hasObject(db, 'index', 'idx_sessions_live')).toBe(true)
       for (const name of [COL_ENTRY, IDX_ENTRY]) {
         expect(ledger(db).find((r) => r.name === name)?.note, name).toBeNull()
       }
     })
 
-    it('老库（台账上船那一刻）：两条都在老库路径上真执行——列建出来、索引建出来', () => {
+    it('老库（台账上船那一刻）：票 7 两条真执行，随后 T1 把活跃索引换成 idx_sessions_live', () => {
       const db = makePreLedgerDb()
       // 前置：夹具确实是老库（无列、无索引、无台账），否则下面的断言恒真
       expect(hasColumn(db, 'sessions', 'archived_at')).toBe(false)
@@ -1531,7 +1576,9 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       initDb()
 
       expect(hasColumn(db, 'sessions', 'archived_at')).toBe(true)
-      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(true)
+      // T1 在票 7 之后执行：先建活索引，再把旧索引 DROP——终点是「新的在、旧的没了」
+      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(false)
+      expect(hasObject(db, 'index', 'idx_sessions_live')).toBe(true)
       // 追加区条目：note 空（补登才写 'baseline'）
       expect(ledger(db).find((r) => r.name === COL_ENTRY)?.note).toBeNull()
       expect(ledger(db).find((r) => r.name === IDX_ENTRY)?.note).toBeNull()
@@ -1568,20 +1615,21 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       expect(hasColumn(db, 'sessions', 'archived_at')).toBe(false)
     })
 
-    it('活跃列表查询走部分索引，且临时 B 树排序消失；对照：无过滤查询不变', () => {
+    it('活跃列表查询走 idx_sessions_live 部分索引，且临时 B 树排序消失；对照：无过滤查询不变', () => {
       setDb(makeFreshDb())
       initDb()
       const db = getDb()
 
-      // SQL 逐字对应 `repository/sessions.ts` 的 listActiveSessions（下方源断言钉着它没漂）
+      // SQL 逐字对应 `repository/sessions.ts` 的 listActiveSessions（下方源断言钉着它没漂）。
+      // T1 起活跃谓词是 `deleted_at IS NULL`（归档退役，ADR 0016）。
       const active = (
         db
           .prepare(
-            `EXPLAIN QUERY PLAN SELECT * FROM sessions WHERE archived_at IS NULL ORDER BY updated_at DESC`
+            `EXPLAIN QUERY PLAN SELECT * FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC`
           )
           .all() as Array<{ detail: string }>
       ).map((r) => r.detail)
-      expect(active.join('\n')).toContain('idx_sessions_active')
+      expect(active.join('\n')).toContain('idx_sessions_live')
       // ⚠️ 判据是「临时 B 树消失」，**不是**「SCAN 字样消失」：这条查询没有等值约束
       // （列表要全量），正确的计划就是「按索引序扫」——`SCAN … USING INDEX` 不是退化。
       // 这与票 2 三条等值索引的判据形状不同，别照搬 `scansIn()`。
@@ -1593,17 +1641,455 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
           .prepare(`EXPLAIN QUERY PLAN SELECT * FROM sessions ORDER BY updated_at DESC`)
           .all() as Array<{ detail: string }>
       ).map((r) => r.detail)
-      expect(all.join('\n')).not.toContain('idx_sessions_active')
+      expect(all.join('\n')).not.toContain('idx_sessions_live')
 
       // 源断言：仓库里那句 SQL 与上面被测的正文同形（防测试量了个漂走的副本）
       const src = fs.readFileSync(new URL('./repository/sessions.ts', import.meta.url), 'utf8')
       expect(src).toContain(
-        `SELECT * FROM sessions WHERE archived_at IS NULL ORDER BY updated_at DESC`
+        `SELECT * FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC`
       )
       const mig = fs.readFileSync(new URL('./migrations.ts', import.meta.url), 'utf8')
       expect(mig).toContain(
-        `CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(updated_at DESC) WHERE archived_at IS NULL`
+        `CREATE INDEX IF NOT EXISTS idx_sessions_live
+      ON sessions(updated_at DESC) WHERE deleted_at IS NULL`
       )
+      expect(mig).toContain('DROP INDEX IF EXISTS idx_sessions_active')
+    })
+  })
+
+  // ─── T1 · 分组两轴模型（session_groups + group_id/deleted_at + 索引替换 + 旧归档迁组）──
+  describe('T1 · 分组两轴模型', () => {
+    const T1_ENTRY =
+      'session_groups 表 + sessions.group_id/deleted_at + 活跃索引替换（T1 分组两轴）'
+
+    const hasColumn = (db: Database.Database, table: string, col: string): boolean =>
+      (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(
+        (r) => r.name === col
+      )
+
+    const hasObject = (db: Database.Database, type: string, name: string): boolean =>
+      db.prepare(`SELECT 1 FROM sqlite_master WHERE type = ? AND name = ?`).get(type, name) !==
+      undefined
+
+    const plan = (db: Database.Database, sql: string, params: unknown[] = []): string[] =>
+      (db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as Array<{ detail: string }>).map(
+        (r) => r.detail
+      )
+
+    /** 「台账上船那一刻」的老库：当前结构退回到 T1 之前（T1 条目本身还没发生） */
+    function makePreT1Db(): Database.Database {
+      const db = makeFreshDb()
+      const start = MIGRATIONS.findIndex((m) => m.name === T1_ENTRY)
+      expect(start, 'T1 条目必须存在').toBeGreaterThan(-1)
+      applyMigrations(db, MIGRATIONS.slice(0, start))
+      return db
+    }
+
+    it('全新库：表/两列/四条索引齐，旧活跃索引退役，台账 note 空（真执行不是补登）', () => {
+      setDb(makeFreshDb())
+      initDb()
+      const db = getDb()
+
+      expect(hasObject(db, 'table', 'session_groups')).toBe(true)
+      expect(hasColumn(db, 'sessions', 'group_id')).toBe(true)
+      expect(hasColumn(db, 'sessions', 'deleted_at')).toBe(true)
+      for (const idx of [
+        'ux_session_groups_name_live',
+        'idx_sessions_group',
+        'idx_sessions_live',
+        'idx_sessions_trash',
+      ]) {
+        expect(hasObject(db, 'index', idx), idx).toBe(true)
+      }
+      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(false)
+      expect(ledger(db).find((r) => r.name === T1_ENTRY)?.note).toBeNull()
+    })
+
+    it('索引用对了：活跃列表 → idx_sessions_live、回收站 → idx_sessions_trash、组内 → idx_sessions_group', () => {
+      setDb(makeFreshDb())
+      initDb()
+      const db = getDb()
+
+      expect(
+        plan(db, 'SELECT * FROM sessions WHERE deleted_at IS NULL ORDER BY updated_at DESC').join(
+          '\n'
+        )
+      ).toContain('idx_sessions_live')
+      expect(plan(db, 'SELECT * FROM sessions WHERE deleted_at IS NOT NULL').join('\n')).toContain(
+        'idx_sessions_trash'
+      )
+      expect(plan(db, 'SELECT * FROM sessions WHERE group_id = ?', ['g1']).join('\n')).toContain(
+        'idx_sessions_group'
+      )
+    })
+
+    it('旧归档迁组：37 条进「归档」组（collapsed=1），archived_at / updated_at 冻结，一条不少', () => {
+      const db = makePreT1Db()
+      const insert = db.prepare(
+        `INSERT INTO sessions (id, title, archived_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      for (let i = 0; i < 37; i++) {
+        insert.run(
+          `arch-${i}`,
+          `归档会话 ${i}`,
+          '2026-01-01T00:00:00.000Z',
+          '2026-01-01 00:00:00',
+          '2026-01-02 00:00:00'
+        )
+      }
+      insert.run('live-1', '活会话 1', null, '2026-01-03 00:00:00', '2026-01-03 00:00:00')
+      insert.run('live-2', '活会话 2', null, '2026-01-04 00:00:00', '2026-01-04 00:00:00')
+
+      setDb(db)
+      applyMigrations(db)
+
+      const group = db.prepare(`SELECT * FROM session_groups WHERE name = '归档'`).get() as
+        { id: string; collapsed: number; deleted_at: string | null } | undefined
+      expect(group).toBeDefined()
+      expect(group!.id).toBe('legacy-archive')
+      expect(group!.collapsed).toBe(1)
+      expect(group!.deleted_at).toBeNull()
+
+      const grouped = db
+        .prepare(`SELECT COUNT(*) n FROM sessions WHERE group_id = ?`)
+        .get(group!.id) as { n: number }
+      expect(grouped.n).toBe(37)
+      // 冻结：归档时刻与「会话活跃度」都不被迁移改写
+      const archived = db
+        .prepare(
+          `SELECT archived_at, updated_at FROM sessions
+            WHERE archived_at IS NOT NULL ORDER BY id LIMIT 1`
+        )
+        .get() as { archived_at: string; updated_at: string }
+      expect(archived.archived_at).toBe('2026-01-01T00:00:00.000Z')
+      expect(archived.updated_at).toBe('2026-01-02 00:00:00')
+      // 活会话不归组
+      const liveGrouped = db
+        .prepare(
+          `SELECT COUNT(*) n FROM sessions WHERE group_id IS NOT NULL AND archived_at IS NULL`
+        )
+        .get() as { n: number }
+      expect(liveGrouped.n).toBe(0)
+      // 一条不少（迁移只加 group_id，不删行）
+      expect((db.prepare(`SELECT COUNT(*) n FROM sessions`).get() as { n: number }).n).toBe(39)
+    })
+
+    it('无归档会话 → 不建空「归档」组（迁移只在需要时建组）', () => {
+      const db = makePreT1Db()
+      db.prepare(`INSERT INTO sessions (id, title) VALUES ('live-only', '只有活会话')`).run()
+
+      setDb(db)
+      applyMigrations(db)
+
+      expect((db.prepare(`SELECT COUNT(*) n FROM session_groups`).get() as { n: number }).n).toBe(0)
+    })
+
+    it('已迁移库重跑：不抛、台账不增长、组不重复、结构不变', () => {
+      const db = makePreT1Db()
+      db.prepare(
+        `INSERT INTO sessions (id, title, archived_at) VALUES ('a1', '旧归档', '2026-01-01T00:00:00.000Z')`
+      ).run()
+      const before = ledger(db).length
+      applyMigrations(db) // 首次落地 T1
+      const after = ledger(db).length
+
+      expect(() => applyMigrations(db)).not.toThrow()
+
+      expect(ledger(db).length).toBe(after)
+      expect(after).toBeGreaterThan(before)
+      expect((db.prepare(`SELECT COUNT(*) n FROM session_groups`).get() as { n: number }).n).toBe(1)
+      expect(
+        (
+          db.prepare(`SELECT group_id FROM sessions WHERE id = 'a1'`).get() as {
+            group_id: string
+          }
+        ).group_id
+      ).toBe('legacy-archive')
+    })
+
+    it('老库（台账上船那一刻）真执行：结构建出来、活跃索引换成 live、note 空', () => {
+      const db = makePreLedgerDb()
+      // 前置：确实没有 T1 结构（否则探针会跳过，测的就不是真执行）
+      expect(hasObject(db, 'table', 'session_groups')).toBe(false)
+      expect(hasColumn(db, 'sessions', 'group_id')).toBe(false)
+
+      setDb(db)
+      initDb()
+
+      expect(hasObject(db, 'table', 'session_groups')).toBe(true)
+      expect(hasColumn(db, 'sessions', 'group_id')).toBe(true)
+      expect(hasColumn(db, 'sessions', 'deleted_at')).toBe(true)
+      expect(hasObject(db, 'index', 'idx_sessions_live')).toBe(true)
+      expect(hasObject(db, 'index', 'idx_sessions_active')).toBe(false)
+      expect(ledger(db).find((r) => r.name === T1_ENTRY)?.note).toBeNull()
+    })
+
+    it('结构已齐但台账无行（探针 true）→ 跳过整条、不撞 duplicate column、只登记', () => {
+      const db = makeOldDb() // 当前全量结构（含 T1 物体）+ 无台账
+      setDb(db)
+      expect(() => initDb()).not.toThrow()
+      // 只登记，不是「补登」：note 为空
+      expect(ledger(db).find((r) => r.name === T1_ENTRY)?.note).toBeNull()
+      // 结构没被再加一遍（列只出现一次）
+      const sql = tableSqlOf(db, 'sessions')
+      expect(sql.match(/group_id/g)?.length).toBe(1)
+      expect(sql.match(/deleted_at/g)?.length).toBe(1)
+    })
+
+    it('组名唯一只约束活组：活组重名抛，软删后可复用同名', () => {
+      setDb(makeFreshDb())
+      initDb()
+      const db = getDb()
+      const insert = db.prepare(
+        `INSERT INTO session_groups (id, name, created_at, updated_at) VALUES (?, ?, ?, ?)`
+      )
+      insert.run('g1', '同名组', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')
+      expect(() =>
+        insert.run('g2', '同名组', '2026-01-02T00:00:00.000Z', '2026-01-02T00:00:00.000Z')
+      ).toThrow(/UNIQUE/)
+      db.prepare(
+        `UPDATE session_groups SET deleted_at = '2026-01-03T00:00:00.000Z' WHERE id = 'g1'`
+      ).run()
+      expect(() =>
+        insert.run('g3', '同名组', '2026-01-04T00:00:00.000Z', '2026-01-04T00:00:00.000Z')
+      ).not.toThrow()
+    })
+  })
+
+  // ─── 票 TR-1 · trace 孤儿洞补齐（execution_id FK）────────────────────────
+  describe('票 TR-1 · retrieval_events / spans 的 execution_id FK', () => {
+    const TR1_ENTRIES = MIGRATIONS.filter((m) => m.ticket === 'TR-1')
+    const TR1_NAMES = [
+      'TR-1 清理 retrieval_events 孤儿（补 FK 前置）',
+      'rebuild retrieval_events（execution_id → execution_logs ON DELETE CASCADE）',
+      'TR-1 清理 spans 孤儿（补 FK 前置）',
+      'rebuild spans（execution_id → execution_logs ON DELETE CASCADE）',
+    ]
+
+    /** 「TR-1 之前」的库：台账齐全，只差本票 4 条（不是「老库」——老库路径不在此测） */
+    function makePreTr1Db(): Database.Database {
+      const db = makeFreshDb()
+      const start = MIGRATIONS.findIndex((m) => m.ticket === 'TR-1')
+      applyMigrations(db, MIGRATIONS.slice(0, start))
+      return db
+    }
+
+    /**
+     * 一条最小父执行链：session + agent + 触发消息 + `execution_logs` 行。
+     * `execution_logs` 的三条既有 FK 要求它们真实存在——夹具不能只插执行行。
+     */
+    function seedExecution(db: Database.Database, executionId: string): void {
+      db.prepare(`INSERT OR IGNORE INTO sessions (id, title) VALUES ('s-1', 't')`).run()
+      db.prepare(
+        `INSERT OR IGNORE INTO agents (id, name, system_prompt, llm_api_key)
+         VALUES ('a-1', 'ds猫', 'p', 'k')`
+      ).run()
+      db.prepare(
+        `INSERT OR IGNORE INTO messages (id, session_id, role, content, mentions)
+         VALUES ('m-trig', 's-1', 'user', 'x', '[]')`
+      ).run()
+      db.prepare(
+        `INSERT INTO execution_logs (id, session_id, agent_id, triggered_by_message_id, status, started_at)
+         VALUES (?, 's-1', 'a-1', 'm-trig', 'completed', '2026-11-15T00:00:00.000Z')`
+      ).run(executionId)
+    }
+
+    /** 一条完整 event 链：event → query → candidate。`executionId` 的父行由调用方决定插不插。 */
+    function seedEventChain(db: Database.Database, executionId: string): void {
+      const rid = Number(
+        db
+          .prepare(
+            `INSERT INTO retrieval_events
+               (execution_id, created_at, threshold_max_distance, param_top_k, reason)
+             VALUES (?, '2026-11-15T00:00:00.000Z', 0.6, 3, 'ok')`
+          )
+          .run(executionId).lastInsertRowid
+      )
+      const qid = Number(
+        db
+          .prepare(
+            `INSERT INTO retrieval_queries (retrieval_id, query_index, query_text, query_embed_ok)
+             VALUES (?, 0, '原话', 1)`
+          )
+          .run(rid).lastInsertRowid
+      )
+      db.prepare(
+        `INSERT INTO retrieval_candidates
+           (query_id, source, doc_path, section_anchor, content_hash, injected)
+         VALUES (?, 'final', 'docs/adr/0002-b.md', '## 决策', 'h-1', 1)`
+      ).run(qid)
+    }
+
+    /** 一条完整 span 链：根 span → 子 span（`llm.chat`）→ span_llm。 */
+    function seedSpanChain(db: Database.Database, executionId: string, prefix: string): void {
+      const rootId = `${prefix}-root`
+      db.prepare(
+        `INSERT INTO spans (span_id, chain_id, execution_id, name, start_at, duration_ms, status)
+         VALUES (?, 'c-1', ?, 'invoke_agent', '2026-11-15T00:00:00.000Z', 5, 'ok')`
+      ).run(rootId, executionId)
+      const llmId = `${prefix}-llm`
+      db.prepare(
+        `INSERT INTO spans
+           (span_id, parent_span_id, chain_id, execution_id, name, start_at, duration_ms, status)
+         VALUES (?, ?, 'c-1', ?, 'llm.chat', '2026-11-15T00:00:01.000Z', 3, 'ok')`
+      ).run(llmId, rootId, executionId)
+      db.prepare(
+        `INSERT INTO span_llm (span_id, provider, model, stream) VALUES (?, 'deepseek', 'm', 1)`
+      ).run(llmId)
+    }
+
+    const count = (db: Database.Database, table: string, executionId: string): number =>
+      (
+        db
+          .prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE execution_id = ?`)
+          .get(executionId) as {
+          n: number
+        }
+      ).n
+
+    const countBySpan = (db: Database.Database, prefix: string): number =>
+      (
+        db.prepare(`SELECT COUNT(*) AS n FROM span_llm WHERE span_id LIKE ?`).get(`${prefix}%`) as {
+          n: number
+        }
+      ).n
+
+    it('4 条条目形态：清理/重建成对出现，顺序固定（先清孤儿再重建）', () => {
+      expect(TR1_ENTRIES.map((m) => m.name)).toEqual(TR1_NAMES)
+      // 重建条目必须走工厂（`sql` 与 `createSql` 同源），清理条目是纯 SQL
+      expect(TR1_ENTRIES.map((m) => (m.run === undefined ? 'sql' : 'run'))).toEqual([
+        'sql',
+        'run',
+        'sql',
+        'run',
+      ])
+    })
+
+    it('A1 老库升级：清存量孤儿 + 重建两表，正常链一行不少、FK 指向 execution_logs(id) CASCADE', () => {
+      const db = makePreTr1Db()
+      // 前置：TR-1 之前「没有这条 FK」——否则下面「补上了」是恒真
+      const before = db.pragma('foreign_key_list(retrieval_events)') as Array<{ from: string }>
+      expect(before.filter((f) => f.from === 'execution_id')).toHaveLength(0)
+
+      // 正常链 + 孤儿链（孤儿 = 父执行已不在，子行由既有 CASCADE 随删）
+      seedExecution(db, 'e-live')
+      seedEventChain(db, 'e-live')
+      seedEventChain(db, 'e-gone')
+      seedSpanChain(db, 'e-live', 'live')
+      seedSpanChain(db, 'e-gone', 'gone')
+
+      setDb(db)
+      initDb()
+
+      // 孤儿链 0 行；正常链一行不少
+      expect(count(db, 'retrieval_events', 'e-gone')).toBe(0)
+      expect(count(db, 'retrieval_events', 'e-live')).toBe(1)
+      expect(
+        (db.prepare('SELECT COUNT(*) AS n FROM retrieval_queries').get() as { n: number }).n
+      ).toBe(1)
+      expect(
+        (db.prepare('SELECT COUNT(*) AS n FROM retrieval_candidates').get() as { n: number }).n
+      ).toBe(1)
+      expect(count(db, 'spans', 'e-gone')).toBe(0)
+      expect(count(db, 'spans', 'e-live')).toBe(2)
+      expect((db.prepare('SELECT COUNT(*) AS n FROM span_llm').get() as { n: number }).n).toBe(1)
+
+      // FK 形状：两表各一条 execution_id → execution_logs.id / CASCADE
+      for (const table of ['retrieval_events', 'spans']) {
+        const fks = db.pragma(`foreign_key_list(${table})`) as Array<{
+          table: string
+          from: string
+          to: string
+          on_delete: string
+        }>
+        const execFk = fks.find((f) => f.from === 'execution_id')
+        expect(execFk, `${table}.execution_id`).toBeDefined()
+        expect(execFk).toMatchObject({
+          table: 'execution_logs',
+          to: 'id',
+          on_delete: 'CASCADE',
+        })
+      }
+      // spans 的自引用原样保留（NO ACTION）
+      const spanFks = db.pragma('foreign_key_list(spans)') as Array<{
+        from: string
+        on_delete: string
+      }>
+      expect(spanFks.find((f) => f.from === 'parent_span_id')?.on_delete).toBe('NO ACTION')
+    })
+
+    it('A2 负例：FK 开启时插不存在的 execution_id → 两表都抛 FOREIGN KEY constraint failed', () => {
+      setDb(makeFreshDb())
+      initDb()
+      const db = getDb()
+
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO retrieval_events
+               (execution_id, created_at, threshold_max_distance, param_top_k, reason)
+             VALUES ('ghost', '2026-11-15T00:00:00.000Z', 0.6, 3, 'ok')`
+          )
+          .run()
+      ).toThrowError(/FOREIGN KEY constraint failed/)
+      expect(() =>
+        db
+          .prepare(
+            `INSERT INTO spans (span_id, execution_id, name, start_at, duration_ms, status)
+             VALUES ('s-ghost', 'ghost', 'invoke_agent', '2026-11-15T00:00:00.000Z', 1, 'ok')`
+          )
+          .run()
+      ).toThrowError(/FOREIGN KEY constraint failed/)
+
+      expect(
+        (db.prepare('SELECT COUNT(*) AS n FROM retrieval_events').get() as { n: number }).n
+      ).toBe(0)
+      expect((db.prepare('SELECT COUNT(*) AS n FROM spans').get() as { n: number }).n).toBe(0)
+    })
+
+    it('A3 级联：删一条 execution_logs → 该执行全链 0 行，另一执行一行不少', () => {
+      setDb(makeFreshDb())
+      initDb()
+      const db = getDb()
+
+      for (const id of ['e-A', 'e-B']) {
+        seedExecution(db, id)
+        seedEventChain(db, id)
+        seedSpanChain(db, id, id)
+      }
+
+      expect(() => db.prepare('DELETE FROM execution_logs WHERE id = ?').run('e-A')).not.toThrow()
+
+      // A：event/query/candidate + spans/span_llm 全 0
+      expect(count(db, 'retrieval_events', 'e-A')).toBe(0)
+      expect(count(db, 'spans', 'e-A')).toBe(0)
+      expect(countBySpan(db, 'e-A')).toBe(0)
+      // B：一行不少
+      expect(count(db, 'retrieval_events', 'e-B')).toBe(1)
+      expect(count(db, 'spans', 'e-B')).toBe(2)
+      expect(countBySpan(db, 'e-B')).toBe(1)
+      expect(
+        (
+          db
+            .prepare(
+              `SELECT COUNT(*) AS n FROM retrieval_candidates rc
+               JOIN retrieval_queries rq ON rq.id = rc.query_id
+               JOIN retrieval_events re ON re.id = rq.retrieval_id
+               WHERE re.execution_id = 'e-B'`
+            )
+            .get() as { n: number }
+        ).n
+      ).toBe(1)
+    })
+
+    it('A7 台账：4 条都真执行（note 为空）；空表 initDb 不报错', () => {
+      setDb(makeFreshDb())
+      expect(() => initDb()).not.toThrow()
+
+      const rows = ledger(getDb()).filter((r) => TR1_NAMES.includes(r.name))
+      expect(rows).toHaveLength(TR1_NAMES.length)
+      for (const row of rows) expect(row.note, row.name).toBeNull()
     })
   })
 })

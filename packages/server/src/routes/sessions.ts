@@ -5,26 +5,43 @@ import {
   SessionUpdateSchema,
   SessionRollbackSchema,
   Events,
-  type SessionConfig,
   type ToolCallInfo,
   type StreamSegment,
 } from '@cat-study/shared'
 import {
   sessions as sessionsRepo,
+  sessionGroups as sessionGroupsRepo,
   agents as agentsRepo,
   messages as messagesRepo,
+  messageSearch as messageSearchRepo,
   executionLogs as execLogsRepo,
   sessionReadState as readStateRepo,
+  trash as trashRepo,
 } from '../db/repository/index.js'
-import type { SessionRow } from '../db/repository/index.js'
+import type { MessageRow, SessionRow } from '../db/repository/index.js'
 import { normalizeIsoMs } from '../db/repository/clock.js'
 import { getIO } from '../connectors/socketio.js'
+import { emitGroupsChanged } from '../connectors/broadcast.js'
+import { blockerError, getSessionBlocker } from './trash-guard.js'
+import { toSessionConfig } from './session-config.js'
 import { toIsoDb } from '../db/repository/time.js'
 import { getExecutionEngine } from '../execution/registry.js'
 import { createLogger } from '../logger.js'
 import { parseJsonArray, parseJsonValue } from '../utils.js'
 
 const log = createLogger('sessions')
+
+/**
+ * 解析历史面板共享的 `role` 查询参数（browse / search 同一口径）。
+ *
+ * 缺省 = 不过滤（含 system，与加参数前完全一致）；只接受 `user` / `agent`，
+ * 其余取值（含空串、`system`、`all`）一律 400——不做大小写/空格归一，避免拼写变体混入。
+ */
+function parseRoleFilter(raw: unknown): { role?: 'user' | 'agent'; error?: string } {
+  if (raw === undefined) return {}
+  if (raw === 'user' || raw === 'agent') return { role: raw }
+  return { error: 'role 只接受 user / agent（缺省 = 不过滤）' }
+}
 
 export async function sessionRoutes(app: FastifyInstance): Promise<void> {
   // ─── POST /api/sessions — 创建会话 ──────────────────
@@ -52,25 +69,29 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     return reply.status(201).send(toSessionConfig(row!))
   })
 
-  // ─── GET /api/sessions — 列出会话（默认过滤已归档）───
-
-  app.get('/api/sessions', async (req) => {
-    // 归档默认过滤（spec §4.1「列表默认过滤 + 『显示已归档』开关」）。开关走显式参数：
-    // 任何非空且非 '0'/'false' 的值都算开——前端只传 '1'，宽松解析是为了手工 curl 时不踩坑。
-    const raw = (req.query as any)?.includeArchived
-    const includeArchived =
-      raw !== undefined && raw !== '' && raw !== '0' && raw !== 'false' && raw !== false
-    const rows = includeArchived
-      ? sessionsRepo.listAllSessions()
-      : sessionsRepo.listActiveSessions()
+  // ─── GET /api/sessions — 列出未删除会话 ──────────────
+  //
+  // 归档面已清退（T5）：旧模型「删除 = 归档」退役（ADR 0016），
+  // 列表只排除回收站（`deleted_at IS NOT NULL`）。
+  app.get('/api/sessions', async () => {
+    const rows = sessionsRepo.listActiveSessions()
+    // 最后消息时间：一次 GROUP BY 批量取，不逐会话查（T6 契约）
+    const lastMessageAt = messagesRepo.getLastMessageAtBySessionIds(rows.map((row) => row.id))
     return rows.map((row) => {
       const session = toSessionConfig(row)
       // Compute unread count: messages created after last_read_at
       const lastRead = readStateRepo.getLastReadAt(row.id) || row.created_at
       session.unreadCount = messagesRepo.countMessagesAfter(row.id, lastRead)
+      session.lastMessageAt = lastMessageAt.get(row.id) ?? null
       return session
     })
   })
+
+  // ─── GET /api/sessions/trash — 回收站条目（未过期）──────────
+  //
+  // **必须注册在 GET /api/sessions/:id 之前**（spec §3.2 路由顺序契约）：静态段优先是
+  // 现在的路由器行为，但显式顺序才是契约——换路由库时 `:id='trash'` 不会把它吞掉。
+  app.get('/api/sessions/trash', async () => ({ entries: trashRepo.listTrash() }))
 
   // ─── GET /api/sessions/:id — 获取会话详情 ───────────
 
@@ -104,19 +125,18 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
       return reply.status(400).send({ error: parsed.error.flatten() })
     }
 
-    const { title, addAgentIds, removeAgentIds, broadcastMode } = parsed.data
+    const { title, addAgentIds, removeAgentIds, broadcastMode, groupId } = parsed.data
 
-    // 支持重命名
-    if (title !== undefined) {
-      sessionsRepo.updateSessionTitle(id, title)
+    // ── 先校验完再写 ──────────────────────────────────────────────
+    // 任一 400 都不该留下半截更新：四个动作（改名 / 广播 / 归组 / 成员）现在统一走
+    // 「校验 → 写入」两段，避免「先改了标题、后面成员校验失败」这种部分生效。
+    // 移动到分组（`groupId=null` = 回未分组）的组必须存在且未删；不做「静默落未分组」——
+    // 前端传了一个不存在的组 id 是 bug，静默吞掉会让它以为成功。
+    if (groupId !== undefined && groupId !== null && !sessionGroupsRepo.getGroupById(groupId)) {
+      return reply.status(400).send({ error: 'GROUP_NOT_FOUND' })
     }
 
-    // 支持切换广播模式
-    if (broadcastMode !== undefined) {
-      sessionsRepo.updateSessionBroadcastMode(id, broadcastMode)
-    }
-
-    // 支持增加/移除 Agent
+    let nextAgentIds: string[] | undefined
     if (addAgentIds?.length || removeAgentIds?.length) {
       const currentIds: string[] = JSON.parse(row.agent_ids || '[]')
 
@@ -129,17 +149,40 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
       }
 
       const removeSet = new Set(removeAgentIds || [])
-      const newIds = currentIds
+      nextAgentIds = currentIds
         .filter((aid) => !removeSet.has(aid))
         .concat(addAgentIds || [])
         // 去重
         .filter((aid, i, arr) => arr.indexOf(aid) === i)
 
-      if (newIds.length === 0) {
+      if (nextAgentIds.length === 0) {
         return reply.status(400).send({ error: '会话至少需要一只猫咪' })
       }
+    }
 
-      sessionsRepo.updateSessionAgentIds(id, JSON.stringify(newIds))
+    // ── 写入 ──────────────────────────────────────────────────────
+    // 支持重命名
+    if (title !== undefined) {
+      sessionsRepo.updateSessionTitle(id, title)
+    }
+
+    // 支持切换广播模式
+    if (broadcastMode !== undefined) {
+      sessionsRepo.updateSessionBroadcastMode(id, broadcastMode)
+    }
+
+    // 移动到分组（不动 `updated_at`：分组是组织动作，不是会话活跃）。
+    // `groupChanged` 只在**归属真的变了**时为真：同值 PATCH（前端重放/双击）不该广播，
+    // 否则每次无关更新都让所有 tab 重拉一遍组列表。
+    const currentGroupId = row.group_id ?? null
+    const groupChanged = groupId !== undefined && (groupId ?? null) !== currentGroupId
+    if (groupId !== undefined) {
+      sessionsRepo.updateSessionGroup(id, groupId)
+    }
+
+    // 支持增加/移除 Agent
+    if (nextAgentIds !== undefined) {
+      sessionsRepo.updateSessionAgentIds(id, JSON.stringify(nextAgentIds))
     }
 
     // emit 通知前端
@@ -150,32 +193,10 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     } catch {
       /* emit 失败不影响响应 */
     }
+    // 组归属变化是**全局**结构变化（左栏所有 tab 都要重拉组列表）；与 SESSION_UPDATE
+    // 的会话房间广播不是一回事，两者都发、互不替代。
+    if (groupChanged) emitGroupsChanged()
     return config
-  })
-
-  // ─── POST /api/sessions/:id/archive — 归档 ──────────
-  // 用户态「删除」的替代形态：数据全留（会话 / 消息 / 成员照常可查），只从默认列表隐藏。
-
-  app.post('/api/sessions/:id/archive', async (req, reply) => {
-    const id = (req.params as any).id
-    if (!sessionsRepo.getSessionById(id)) {
-      return reply.status(404).send({ error: 'Session not found' })
-    }
-
-    sessionsRepo.archiveSession(id)
-    return reply.send(emitArchived(id))
-  })
-
-  // ─── POST /api/sessions/:id/unarchive — 取消归档 ────
-
-  app.post('/api/sessions/:id/unarchive', async (req, reply) => {
-    const id = (req.params as any).id
-    if (!sessionsRepo.getSessionById(id)) {
-      return reply.status(404).send({ error: 'Session not found' })
-    }
-
-    sessionsRepo.unarchiveSession(id)
-    return reply.send(emitArchived(id))
   })
 
   // ─── DELETE /api/sessions/:id/messages — 清空消息 ────
@@ -327,23 +348,140 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
       to: to ?? undefined,
     })
 
-    return rows.map((r) => {
-      const msgImages: string[] = parseJsonArray(r.images)
-      return {
-        id: r.id,
-        sessionId: r.session_id,
-        agentId: r.agent_id || null,
-        role: r.role,
-        content: r.content,
-        images: msgImages.length > 0 ? msgImages : undefined,
-        mentions: JSON.parse(r.mentions || '[]'),
-        taskId: r.task_id || null,
-        thinkingContent: r.thinking_content || undefined,
-        toolContent: parseJsonValue<ToolCallInfo[]>(r.tool_content),
-        segments: parseJsonValue<StreamSegment[]>(r.segments),
-        createdAt: toIsoDb(r.created_at),
-      }
+    return rows.map(toMessageDto)
+  })
+
+  // ─── GET /api/sessions/:id/messages/browse — 历史面板默认列表 ──
+  //
+  // 右栏历史面板**无搜索词**时的取数口。与 `/messages` 的关键差异：`role` 缺省时**含 system**
+  // （人看的历史视图是全貌，运维通告也在历史里），且额外返回 `total`。
+  // `role=user|agent` 时 rows 与 total 同口径（筛选下推服务端，前端不再二次过滤）。
+  // 日期条 facets 是独立维度（回答「哪几天有消息」），不随 role 收缩。
+  // 分页/时间窗语义与 `/search` 逐字一致；行投影复用 `toMessageDto`。
+
+  app.get('/api/sessions/:id/messages/browse', async (req, reply) => {
+    const id = (req.params as any).id
+
+    if (!sessionsRepo.getSessionById(id)) {
+      return reply.status(404).send({ error: 'Session not found' })
+    }
+
+    const q = (req.query as any) ?? {}
+    const parsedLimit = parseInt(q.limit ?? '', 10)
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 100) : 50
+
+    const roleFilter = parseRoleFilter(q.role)
+    if (roleFilter.error) {
+      return reply.status(400).send({ error: roleFilter.error })
+    }
+
+    const before = q.before
+    if (before !== undefined && (typeof before !== 'string' || !before.trim())) {
+      return reply.status(400).send({ error: 'before 必须是非空字符串（消息 id 游标）' })
+    }
+    const from = q.from
+    if (from !== undefined && (typeof from !== 'string' || !from.trim())) {
+      return reply.status(400).send({ error: 'from 必须是非空字符串（created_at 下界）' })
+    }
+    const to = q.to
+    if (to !== undefined && (typeof to !== 'string' || !to.trim())) {
+      return reply.status(400).send({ error: 'to 必须是非空字符串（created_at 上界）' })
+    }
+
+    const result = messageSearchRepo.listSessionMessages(id, {
+      limit,
+      before: before ?? undefined,
+      from: from ?? undefined,
+      to: to ?? undefined,
+      role: roleFilter.role,
     })
+
+    return { rows: result.rows.map(toMessageDto), total: result.total }
+  })
+
+  // ─── GET /api/sessions/:id/messages/facets — 历史面板日期索引 ──
+  //
+  // 右栏历史面板的日期条：哪些天/月有消息、各多少条。**按 `tzOffset` 换算后分组**，
+  // 不是截 UTC 日期——否则东八区的晚间消息会错落到前一天（静默错位）。
+  // `total` 含 system：这是给人看的历史视图，运维通告也在历史里。
+
+  app.get('/api/sessions/:id/messages/facets', async (req, reply) => {
+    const id = (req.params as any).id
+
+    if (!sessionsRepo.getSessionById(id)) {
+      return reply.status(404).send({ error: 'Session not found' })
+    }
+
+    const raw = (req.query as any)?.tzOffset
+    let tzOffset = 0
+    if (raw !== undefined && raw !== '') {
+      const n = Number(raw)
+      if (!Number.isFinite(n)) {
+        return reply
+          .status(400)
+          .send({ error: 'tzOffset 必须是数字（分钟，UTC 偏移，如东八区 480）' })
+      }
+      tzOffset = Math.max(-840, Math.min(840, Math.trunc(n)))
+    }
+
+    return messageSearchRepo.getSessionMessageFacets(id, tzOffset)
+  })
+
+  // ─── GET /api/sessions/:id/messages/search — 历史面板全文搜索 ──
+  //
+  // rows 的投影**复用 `/messages` 的 `toMessageDto`**（不另写第二份 11 字段映射：
+  // 两处映射必然漂移）；`total` 是该 q + 时间窗 + role 的匹配总数，不受 before/limit 影响。
+  // `role` 与 browse 同一解析口径：缺省不过滤，非法值 400。
+
+  app.get('/api/sessions/:id/messages/search', async (req, reply) => {
+    const id = (req.params as any).id
+
+    if (!sessionsRepo.getSessionById(id)) {
+      return reply.status(404).send({ error: 'Session not found' })
+    }
+
+    const q = (req.query as any) ?? {}
+    const term = typeof q.q === 'string' ? q.q : ''
+    if (!term.trim()) {
+      return reply.status(400).send({ error: '搜索词 q 必填，且 trim 后不能为空' })
+    }
+    if (term.trim().length > 200) {
+      return reply.status(400).send({ error: '搜索词 q 长度不得超过 200 字符' })
+    }
+
+    const roleFilter = parseRoleFilter(q.role)
+    if (roleFilter.error) {
+      return reply.status(400).send({ error: roleFilter.error })
+    }
+
+    // `parseInt(...) || 50` 会把合法值 0 折成 50（'0' 是真值串），故显式判 NaN：
+    // 缺省 / 非数字 → 50，数字才进 clamp [1,100]
+    const parsedLimit = parseInt(q.limit ?? '', 10)
+    const limit = Number.isFinite(parsedLimit) ? Math.min(Math.max(parsedLimit, 1), 100) : 50
+
+    const before = q.before
+    if (before !== undefined && (typeof before !== 'string' || !before.trim())) {
+      return reply.status(400).send({ error: 'before 必须是非空字符串（消息 id 游标）' })
+    }
+    const from = q.from
+    if (from !== undefined && (typeof from !== 'string' || !from.trim())) {
+      return reply.status(400).send({ error: 'from 必须是非空字符串（created_at 下界）' })
+    }
+    const to = q.to
+    if (to !== undefined && (typeof to !== 'string' || !to.trim())) {
+      return reply.status(400).send({ error: 'to 必须是非空字符串（created_at 上界）' })
+    }
+
+    const result = messageSearchRepo.searchSessionMessages(id, {
+      q: term,
+      limit,
+      before: before ?? undefined,
+      from: from ?? undefined,
+      to: to ?? undefined,
+      role: roleFilter.role,
+    })
+
+    return { rows: result.rows.map(toMessageDto), total: result.total }
   })
 
   // ─── GET /api/sessions/:id/executions — 执行元数据（耗时/token 展示投影）──
@@ -391,61 +529,147 @@ export async function sessionRoutes(app: FastifyInstance): Promise<void> {
     return { ok: true }
   })
 
-  // ─── DELETE /api/sessions/:id — 删除会话 ────────────
-
+  // ─── DELETE /api/sessions/:id — 移入回收站（幂等）─────
+  //
+  // 与票 7 的物理删除是**语义反转**：只写 `sessions.deleted_at`，消息 / 执行日志 / 绑定
+  // 依赖全留 7 天。读取口径（spec §3.2）：
+  // - 从未存在 / 已彻底清除 → 404；
+  // - 已删且不是整组条目成员 → 200 返回**首次** `deletedAt`（不重置 7 天计时）；
+  // - 已删且属于某次整组删除 → 409 `SESSION_IN_TRASH_GROUP`（它已作为组条目在回收站里）；
+  // - 忙碌 / 绑定守卫**只在 `deleted_at IS NULL` 时跑**（第二次删除不会被自己的忙碌挡回）。
   app.delete('/api/sessions/:id', async (req, reply) => {
     const id = (req.params as any).id
+    const row = sessionsRepo.getSessionByIdIncludingDeleted(id)
+    if (!row) return reply.status(404).send({ error: 'Session not found' })
 
-    if (!sessionsRepo.getSessionById(id)) {
-      return reply.status(404).send({ error: 'Session not found' })
+    if (row.deleted_at !== null) {
+      const groupId = groupBatchOf(row)
+      if (groupId !== null) {
+        return reply.status(409).send({ error: 'SESSION_IN_TRASH_GROUP', groupId })
+      }
+      return {
+        id,
+        deletedAt: row.deleted_at,
+        purgeAfter: trashRepo.purgeAfterOf(row.deleted_at),
+      }
     }
 
-    // 删除关联数据（按外键依赖顺序）
-    execLogsRepo.deleteExecutionLogsBySession(id)
-    messagesRepo.deleteMessagesBySession(id)
-    sessionsRepo.deleteSession(id)
+    const blocker = getSessionBlocker(row)
+    if (blocker) {
+      return reply.status(409).send({ error: blockerError([blocker]), sessions: [blocker] })
+    }
 
-    // C1 dispose：同步清理引擎内该会话全部槽位——否则 (agentId, sessionId)
-    // 槽位只增不减，连续开/关会话 snapshot 膨胀（OQ1 审查缺口）
+    const deletedAt = new Date().toISOString()
+    sessionsRepo.trashSession(id, deletedAt)
+    // 软删成功后清引擎槽位（C1：槽位只增不减；忙碌守卫已挡掉在跑的会话，这里收的是
+    // idle 残留槽位）。disposeSession 只清内存，不中断 stream——与「先停后删」是两件事。
     getExecutionEngine()?.disposeSession(id)
+    emitGlobal(Events.SESSION_TRASHED, { sessionIds: [id], groupIds: [] })
+    return { id, deletedAt, purgeAfter: trashRepo.purgeAfterOf(deletedAt) }
+  })
 
-    // 通知所有已连接的客户端（支持多 tab 同步）
-    const io = getIO()
-    if (io) {
-      io.emit(Events.SESSION_DELETED, { sessionId: id })
+  // ─── POST /api/sessions/:id/restore — 恢复单条 ────────
+  app.post('/api/sessions/:id/restore', async (req, reply) => {
+    const id = (req.params as any).id
+    const row = sessionsRepo.getSessionByIdIncludingDeleted(id)
+    if (!row || row.deleted_at === null) {
+      return reply.status(404).send({ error: 'Session not in trash' })
+    }
+    const batchGroupId = groupBatchOf(row)
+    if (batchGroupId !== null) {
+      return reply.status(409).send({ error: 'SESSION_IN_TRASH_GROUP', groupId: batchGroupId })
+    }
+    if (isExpired(row.deleted_at)) {
+      return reply.status(404).send({ error: 'Session not in trash' })
     }
 
-    return { ok: true }
+    // 原组还活着 → 回原组；已删 / 已清除 → 落未分组（spec §4.2）
+    const targetGroupId =
+      row.group_id !== null && sessionGroupsRepo.getGroupById(row.group_id) ? row.group_id : null
+    sessionsRepo.restoreSession(id, targetGroupId)
+    const restored = sessionsRepo.getSessionByIdIncludingDeleted(id)!
+    const config = toSessionConfig(restored)
+    emitGlobal(Events.SESSION_RESTORED, { groupId: targetGroupId, sessions: [config] })
+    return { session: config, groupId: targetGroupId }
+  })
+
+  // ─── DELETE /api/sessions/:id/purge — 彻底删除单条 ────
+  app.delete('/api/sessions/:id/purge', async (req, reply) => {
+    const id = (req.params as any).id
+    const row = sessionsRepo.getSessionByIdIncludingDeleted(id)
+    if (!row) return reply.status(404).send({ error: 'Session not found' })
+    if (row.deleted_at === null) {
+      return reply.status(409).send({ error: 'SESSION_NOT_TRASHED' })
+    }
+    const batchGroupId = groupBatchOf(row)
+    if (batchGroupId !== null) {
+      return reply.status(409).send({ error: 'SESSION_IN_TRASH_GROUP', groupId: batchGroupId })
+    }
+
+    trashRepo.purgeSessionRecord(id)
+    getExecutionEngine()?.disposeSession(id)
+    emitGlobal(Events.SESSION_PURGED, { sessionIds: [id], groupIds: [] })
+    return { id }
+  })
+
+  // ─── DELETE /api/trash — 清空回收站 ───────────────────
+  //
+  // 含过期未清扫的条目：用户点「清空」时不该留下「已过期但还没到整点清扫」的残余。
+  app.delete('/api/trash', async () => {
+    const { groupIds, sessionIds } = trashRepo.emptyTrash()
+    const engine = getExecutionEngine()
+    if (engine) {
+      for (const id of sessionIds) engine.disposeSession(id)
+    }
+    if (sessionIds.length > 0 || groupIds.length > 0) {
+      emitGlobal(Events.SESSION_PURGED, { sessionIds, groupIds })
+    }
+    if (groupIds.length > 0) emitGroupsChanged()
+    return { purged: { groups: groupIds.length, sessions: sessionIds.length } }
   })
 }
 
-/** 归档态变化后：全局广播 + 返回新配置（`archivedAt` 一律过归一器——列已是 ISO，但接口
- *  形态统一走 `toIsoDb` 免得日后有人把这里换成秒级列时静默漂移）。 */
-function emitArchived(id: string): SessionConfig {
-  const row = sessionsRepo.getSessionById(id)!
-  const config = toSessionConfig(row)
+/** 已删会话所属的「整组删除」组 id：组与会话 `deleted_at` **精确相等**才是同批。
+ *
+ *  组内更早单删的会话时间戳不同 → 返回 null，它属于独立的会话条目（ADR D3 不变量）。 */
+function groupBatchOf(row: SessionRow): string | null {
+  if (row.deleted_at === null || row.group_id === null) return null
+  const group = sessionGroupsRepo.getGroupByIdIncludingDeleted(row.group_id)
+  return group && group.deleted_at === row.deleted_at ? group.id : null
+}
+
+/** 已过期（`deleted_at <= now-7d`）：列表已滤掉，恢复接口按「不存在」处理（spec §4.2）。 */
+function isExpired(deletedAt: string): boolean {
+  return deletedAt <= trashRepo.trashCutoff()
+}
+
+/** 全局广播（列表级 UI 态）；emit 失败不影响已提交的写操作。 */
+function emitGlobal(event: string, payload: unknown): void {
   try {
-    // 全局广播（非会话房间）——归档改的是列表可见性，受影响的是所有看列表的客户端
-    getIO()?.emit(Events.SESSION_ARCHIVED, {
-      sessionId: id,
-      archivedAt: config.archivedAt ?? null,
-    })
+    getIO()?.emit(event, payload)
   } catch {
     /* emit 失败不影响响应 */
   }
-  return config
 }
 
-function toSessionConfig(row: SessionRow): SessionConfig {
+/** 消息行 → 前端 wire 形状（11 字段）。
+ *
+ *  `/messages`、`/messages/browse`、`/messages/search` **共用这一份**：投影是前端消费的
+ *  契约，抄第二份必然漂移（一个端点加了字段、另一个没加，前端拿到两种形状）。 */
+function toMessageDto(r: MessageRow) {
+  const msgImages: string[] = parseJsonArray(r.images)
   return {
-    id: row.id,
-    title: row.title,
-    agentIds: JSON.parse(row.agent_ids || '[]'),
-    broadcastMode: !!row.broadcast_mode,
-    createdAt: row.created_at.replace(' ', 'T') + 'Z',
-    updatedAt: row.updated_at.replace(' ', 'T') + 'Z',
-    handoffFrom: row.handoff_from || null,
-    runningSummary: row.running_summary || null,
-    archivedAt: row.archived_at ? toIsoDb(row.archived_at) : null,
+    id: r.id,
+    sessionId: r.session_id,
+    agentId: r.agent_id || null,
+    role: r.role,
+    content: r.content,
+    images: msgImages.length > 0 ? msgImages : undefined,
+    mentions: JSON.parse(r.mentions || '[]'),
+    taskId: r.task_id || null,
+    thinkingContent: r.thinking_content || undefined,
+    toolContent: parseJsonValue<ToolCallInfo[]>(r.tool_content),
+    segments: parseJsonValue<StreamSegment[]>(r.segments),
+    createdAt: toIsoDb(r.created_at),
   }
 }

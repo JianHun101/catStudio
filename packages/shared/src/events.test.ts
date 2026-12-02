@@ -47,15 +47,21 @@ describe('Events', () => {
     expect(Events.HANDOFF_FAILED).toBe('handoff-failed')
   })
 
-  it('has SESSION_ARCHIVED server→client event（票 7 归档态变化广播）', () => {
-    expect(Events.SESSION_ARCHIVED).toBe('session-archived')
-  })
-
   it('has SESSION_ROLLED_BACK server→client event（T1 同会话回退）', () => {
     expect(Events.SESSION_ROLLED_BACK).toBe('session-rolled-back')
   })
 
-  it('has exactly 28 event constants', () => {
-    expect(Object.keys(Events)).toHaveLength(28)
+  it('has GROUPS_CHANGED server→client event（T1 分组结构变化）', () => {
+    expect(Events.GROUPS_CHANGED).toBe('groups-changed')
+  })
+
+  it('has 回收站三事件（T2 软删 / 恢复 / 彻底清除）', () => {
+    expect(Events.SESSION_TRASHED).toBe('session-trashed')
+    expect(Events.SESSION_RESTORED).toBe('session-restored')
+    expect(Events.SESSION_PURGED).toBe('session-purged')
+  })
+
+  it('has exactly 31 event constants', () => {
+    expect(Object.keys(Events)).toHaveLength(31)
   })
 })

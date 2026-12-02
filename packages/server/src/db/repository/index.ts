@@ -15,7 +15,10 @@ import type Database from 'better-sqlite3'
 // 导入各实体的 setRepoDb
 import { setRepoDb as setAgentsDb } from './agents.js'
 import { setRepoDb as setSessionsDb } from './sessions.js'
+import { setRepoDb as setSessionGroupsDb } from './sessionGroups.js'
+import { setRepoDb as setTrashDb } from './trash.js'
 import { setRepoDb as setMessagesDb } from './messages.js'
+import { setRepoDb as setMessageSearchDb } from './message-search.js'
 import { setRepoDb as setKnowledgeDb } from './knowledge.js'
 import { setRepoDb as setExecutionLogsDb } from './executionLogs.js'
 import { setRepoDb as setSessionReadStateDb } from './sessionReadState.js'
@@ -32,12 +35,16 @@ import { setRepoDb as setRetrievalEventsDb } from './retrievalEvents.js'
 import { setRepoDb as setTraceDetailsDb } from './traceDetails.js'
 import { setRepoDb as setSpansDb } from './spans.js'
 import { setRepoDb as setDependentsDb } from './dependents.js'
+import { setRepoDb as setServerBootsDb } from './serverBoots.js'
 
 /** 初始化所有 repository 模块的 db 实例（在 initDb() 之后调用） */
 export function initRepository(db: Database.Database): void {
   setAgentsDb(db)
   setSessionsDb(db)
+  setSessionGroupsDb(db)
+  setTrashDb(db)
   setMessagesDb(db)
+  setMessageSearchDb(db)
   setKnowledgeDb(db)
   setExecutionLogsDb(db)
   setSessionReadStateDb(db)
@@ -54,12 +61,16 @@ export function initRepository(db: Database.Database): void {
   setTraceDetailsDb(db)
   setSpansDb(db)
   setDependentsDb(db)
+  setServerBootsDb(db)
 }
 
 // 按实体分组导出，调用方用 repo.agents.xxx / repo.sessions.xxx 等
 export * as agents from './agents.js'
 export * as sessions from './sessions.js'
+export * as sessionGroups from './sessionGroups.js'
+export * as trash from './trash.js'
 export * as messages from './messages.js'
+export * as messageSearch from './message-search.js'
 export * as knowledge from './knowledge.js'
 export * as executionLogs from './executionLogs.js'
 export * as sessionReadState from './sessionReadState.js'
@@ -75,6 +86,7 @@ export * as chunks from './chunks.js'
 export * as retrievalEvents from './retrievalEvents.js'
 export * as traceDetails from './traceDetails.js'
 export * as spans from './spans.js'
+export * as serverBoots from './serverBoots.js'
 
 export type { SpanInput, SpanRow, LlmSpanDetail } from './spans.js'
 export type {
@@ -84,6 +96,7 @@ export type {
   PromptSectionMeta,
 } from './traceDetails.js'
 export type { SessionTraceRow } from './executionLogs.js'
+export type { SessionGroupRow, SessionGroupWithCount } from './sessionGroups.js'
 
 // Row 类型也一并导出
 export type {

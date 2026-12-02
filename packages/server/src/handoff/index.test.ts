@@ -7,6 +7,7 @@ import {
   nextHandoffTitle,
   performHandoff,
   resolveHandoffTarget,
+  generateFullSummary,
 } from './index.js'
 import { createTestDb, isolatedTestDir } from '../test-helpers.js'
 import { setDb, resetDb } from '../db/index.js'
@@ -307,21 +308,45 @@ describe('handoff', () => {
     })
   })
 
-  // ─── performHandoff — 空壳清理 + 去重守卫（方案 C） ──────────
-  describe('performHandoff — 去重守卫修复', () => {
+  // ─── performHandoff — 空壳按年龄清理 + 窗内复用（双框修复票） ──────────
+  describe('performHandoff — 空壳年龄窗 + 窗内复用', () => {
     let db: Database.Database
+    /** 捕获 stdout 的 info 行（`log.warn`/`info` 走 process.stdout.write）——AC1 要断 dedup 行 */
+    let captured: string[] = []
+    let stdoutSpy: ReturnType<typeof vi.spyOn>
     // 假 HandoffBus（第 2 刀：performHandoff 从 io 收窄为 bus）
-    const mockBus = { emitSessionHandoff: vi.fn(), emitHandoffFailed: vi.fn() } as any
+    const mockBus = {
+      emitSessionHandoff: vi.fn(),
+      emitHandoffFailed: vi.fn(),
+      emitSessionDeleted: vi.fn(),
+    } as any
 
     const insertSession = (
       id: string,
-      opts: { handoffFrom?: string; runningSummary?: string | null } = {}
+      opts: { handoffFrom?: string; runningSummary?: string | null; groupId?: string | null } = {}
     ) => {
       db.prepare(
-        `INSERT INTO sessions (id, title, handoff_from, running_summary)
-         VALUES (?, 'test', ?, ?)`
-      ).run(id, opts.handoffFrom ?? null, opts.runningSummary ?? null)
+        `INSERT INTO sessions (id, title, handoff_from, running_summary, group_id)
+         VALUES (?, 'test', ?, ?, ?)`
+      ).run(id, opts.handoffFrom ?? null, opts.runningSummary ?? null, opts.groupId ?? null)
     }
+
+    /**
+     * 插入**钉住年龄**的会话——年龄窗用例必须钉：不钉则插入与清理同秒，
+     * 窗内/窗外两分支落到同一侧，断言恒真（假绿门）。
+     * 口径与列一致：秒级 `datetime('now')` 产物。
+     */
+    const insertSessionAged = (id: string, ageSeconds: number, handoffFrom?: string) => {
+      db.prepare(
+        `INSERT INTO sessions (id, title, handoff_from, created_at)
+         VALUES (?, 'test', ?, datetime('now', ?))`
+      ).run(id, handoffFrom ?? null, `-${ageSeconds} seconds`)
+    }
+
+    const childrenOf = (parentId: string) =>
+      db.prepare('SELECT id FROM sessions WHERE handoff_from = ?').all(parentId) as Array<{
+        id: string
+      }>
 
     const insertMessage = (id: string, sessionId: string) => {
       db.prepare(
@@ -330,56 +355,140 @@ describe('handoff', () => {
       ).run(id, sessionId)
     }
 
+    /** 在指定级别下跑体，跑完复位（vitest 配置把 LOG_LEVEL 设成 error，info 行默认被丢） */
+    const withLogLevel = async <T>(level: 'info', fn: () => Promise<T>): Promise<T> => {
+      const prev = getLogLevel()
+      setLogLevel(level)
+      try {
+        return await fn()
+      } finally {
+        setLogLevel(prev)
+      }
+    }
+
     beforeEach(() => {
       db = createTestDb()
       setDb(db)
       initRepository(db)
       process.env.SUMMARY_API_KEY = 'test-key'
       process.env.HANDOFF_ENABLED = 'true'
+      captured = []
+      stdoutSpy = vi.spyOn(process.stdout, 'write').mockImplementation((chunk: any) => {
+        captured.push(String(chunk))
+        return true
+      })
     })
 
     afterEach(() => {
+      stdoutSpy.mockRestore()
       resetDb()
       delete process.env.SUMMARY_API_KEY
       vi.clearAllMocks()
     })
 
-    it('AC1: 只有空壳子会话 → 再次交接成功，空壳先删，sessions 只剩 1 个子会话', async () => {
-      insertSession('parent-a')
-      insertSession('child-shell', { handoffFrom: 'parent-a' }) // 0 条消息空壳
+    it('AC1: 窗内 0 消息空壳 → 复用早退：不删不建不 emit、不生成摘要、返回 null、日志留 dedup 行', async () => {
+      insertSession('parent-fresh')
+      insertSessionAged('child-fresh', 30, 'parent-fresh') // 窗内空壳 = 刚交接出的新会话
 
-      const result = await performHandoff('parent-a', mockBus)
+      const result = await withLogLevel('info', () => performHandoff('parent-fresh', mockBus))
+
+      expect(result).toBeNull()
+      // 子会话行仍在，且没有多出第二条
+      expect(childrenOf('parent-fresh')).toEqual([{ id: 'child-fresh' }])
+      expect(mockBus.emitSessionHandoff).not.toHaveBeenCalled()
+      expect(mockBus.emitSessionDeleted).not.toHaveBeenCalled()
+      // 摘要 LLM 调用被省掉（重复交接白花钱的那一笔）
+      expect(chatComplete).not.toHaveBeenCalled()
+      expect(captured.join('')).toContain('handoff dedup: reusing fresh empty child')
+    })
+
+    it('AC2: 窗外空壳 → 删除 + emitSessionDeleted 一次 + 随后全流程重建', async () => {
+      insertSession('parent-stale')
+      insertSessionAged('child-stale', 3600, 'parent-stale') // 窗外空壳 = 真孤儿
+
+      const result = await performHandoff('parent-stale', mockBus)
 
       expect(result).not.toBeNull()
-      expect(result!.oldSessionId).toBe('parent-a')
-      // 空壳被删 + 新子会话创建 → 只剩 1 个
-      const children = db
-        .prepare('SELECT id FROM sessions WHERE handoff_from = ?')
-        .all('parent-a') as Array<{ id: string }>
+      expect(result!.oldSessionId).toBe('parent-stale')
+      expect(mockBus.emitSessionDeleted).toHaveBeenCalledTimes(1)
+      expect(mockBus.emitSessionDeleted).toHaveBeenCalledWith('child-stale')
+      // 旧壳被删 + 新会话创建 → 只剩重建出的那一个
+      const children = childrenOf('parent-stale')
       expect(children).toHaveLength(1)
       expect(children[0].id).toBe(result!.newSessionId)
-      // 前端收到切换通知
       expect(mockBus.emitSessionHandoff).toHaveBeenCalledWith({
-        oldSessionId: 'parent-a',
+        oldSessionId: 'parent-stale',
         newSessionId: result!.newSessionId,
         summary: '测试总结内容',
       })
     })
 
-    it('AC2: 已有真实子会话（≥1 条消息）→ 去重保护，返回 null，不新建', async () => {
-      insertSession('parent-b')
-      insertSession('child-real', { handoffFrom: 'parent-b' })
-      insertMessage('m-1', 'child-real')
+    it('AC3: 子会话 ≥1 消息 → 两个 repo 函数均不碰它（窗外也不删），走「已交接」早退', async () => {
+      insertSession('parent-real')
+      insertSessionAged('child-real', 3600, 'parent-real') // 年龄在窗外，但有消息 ⇒ 不是空壳
+      insertMessage('m-real', 'child-real')
 
-      const result = await performHandoff('parent-b', mockBus)
+      const result = await performHandoff('parent-real', mockBus)
 
       expect(result).toBeNull()
-      const children = db
-        .prepare('SELECT id FROM sessions WHERE handoff_from = ?')
-        .all('parent-b') as Array<{ id: string }>
-      expect(children).toHaveLength(1)
-      expect(children[0].id).toBe('child-real')
+      expect(childrenOf('parent-real')).toEqual([{ id: 'child-real' }])
+      expect(mockBus.emitSessionDeleted).not.toHaveBeenCalled()
       expect(mockBus.emitSessionHandoff).not.toHaveBeenCalled()
+      expect(chatComplete).not.toHaveBeenCalled()
+    })
+
+    it('窗内空壳 + 同父真实子会话并存 → 真实交接优先，空壳不动、零 emit', async () => {
+      insertSession('parent-mixed')
+      insertSessionAged('child-real', 3600, 'parent-mixed')
+      insertMessage('m-mixed', 'child-real')
+      insertSessionAged('child-fresh', 5, 'parent-mixed')
+
+      const result = await performHandoff('parent-mixed', mockBus)
+
+      expect(result).toBeNull()
+      expect(childrenOf('parent-mixed')).toHaveLength(2)
+      expect(mockBus.emitSessionDeleted).not.toHaveBeenCalled()
+      expect(mockBus.emitSessionHandoff).not.toHaveBeenCalled()
+    })
+
+    it('子会话继承父会话 group_id；父未分组时子也未分组（交接链归组，ADR 0016 D6）', async () => {
+      db.prepare(
+        `INSERT INTO session_groups (id, name, created_at, updated_at)
+         VALUES ('g-handoff', '交接链', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:00.000Z')`
+      ).run()
+      insertSession('parent-grouped', { groupId: 'g-handoff' })
+      const grouped = await performHandoff('parent-grouped', mockBus)
+      expect(grouped).not.toBeNull()
+      expect(
+        (
+          db.prepare(`SELECT group_id FROM sessions WHERE id = ?`).get(grouped!.newSessionId) as {
+            group_id: string | null
+          }
+        ).group_id
+      ).toBe('g-handoff')
+
+      insertSession('parent-ungrouped')
+      const ungrouped = await performHandoff('parent-ungrouped', mockBus)
+      expect(ungrouped).not.toBeNull()
+      expect(
+        (
+          db.prepare(`SELECT group_id FROM sessions WHERE id = ?`).get(ungrouped!.newSessionId) as {
+            group_id: string | null
+          }
+        ).group_id
+      ).toBeNull()
+    })
+
+    it('重复交接：连续两次都不产生第二条子会话（同一父会话只留一条）', async () => {
+      insertSession('parent-twice')
+      insertSessionAged('child-stale', 3600, 'parent-twice')
+
+      const first = await performHandoff('parent-twice', mockBus)
+      const second = await performHandoff('parent-twice', mockBus)
+
+      expect(first).not.toBeNull()
+      expect(second).toBeNull() // 第二次：新壳在窗内 → 复用早退
+      expect(childrenOf('parent-twice')).toEqual([{ id: first!.newSessionId }])
     })
   })
 
@@ -388,7 +497,11 @@ describe('handoff', () => {
     let db: Database.Database
     // 假 HandoffBus（第 2 刀：房间路由归 adapter，此处只断言 payload）
     const handoffFailed = vi.fn()
-    const mockBus = { emitSessionHandoff: vi.fn(), emitHandoffFailed: handoffFailed } as any
+    const mockBus = {
+      emitSessionHandoff: vi.fn(),
+      emitHandoffFailed: handoffFailed,
+      emitSessionDeleted: vi.fn(),
+    } as any
 
     const insertSession = (id: string) => {
       db.prepare(
@@ -445,6 +558,171 @@ describe('handoff', () => {
       })
       // 成功路径的全局通知不被触发（这是失败路径）
       expect(mockBus.emitSessionHandoff).not.toHaveBeenCalled()
+    })
+  })
+
+  // ─── generateFullSummary — 摘要链（增量 / 自愈 / 边界元数据）──────────
+  describe('generateFullSummary — 摘要链', () => {
+    let db: Database.Database
+
+    /** 500 条消息：id/正文/created_at 全部可区分，且条数 > 旧的 300 条上限 */
+    const TOTAL = 500
+    const MSG_ID = (i: number) => `m-${String(i).padStart(4, '0')}`
+    const MSG_BODY = (i: number) => `消息正文-${String(i).padStart(3, '0')}`
+    const MSG_AT = (i: number) => new Date(Date.UTC(2026, 7, 1, 0, 0, 0, i)).toISOString()
+
+    function insertMessages(sessionId = 's-chain'): void {
+      const stmt = db.prepare(
+        `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+         VALUES (?, ?, 'user', ?, '[]', ?)`
+      )
+      const tx = db.transaction(() => {
+        for (let i = 1; i <= TOTAL; i++) {
+          stmt.run(MSG_ID(i), sessionId, MSG_BODY(i), MSG_AT(i))
+        }
+      })
+      tx()
+    }
+
+    function setSummaries(entries: unknown[], sessionId = 's-chain'): void {
+      db.prepare('UPDATE sessions SET compressed_summaries = ? WHERE id = ?').run(
+        JSON.stringify(entries),
+        sessionId
+      )
+    }
+
+    function lastPrompt(): string {
+      const calls = vi.mocked(chatComplete).mock.calls
+      return calls[calls.length - 1][1] as string
+    }
+
+    beforeEach(() => {
+      db = createTestDb()
+      setDb(db)
+      initRepository(db)
+      db.prepare(`INSERT INTO sessions (id, title, agent_ids) VALUES ('s-chain', '链', '[]')`).run()
+      process.env.SUMMARY_API_KEY = 'test-key'
+      vi.mocked(chatComplete).mockReset()
+      vi.mocked(chatComplete).mockResolvedValue('合并后的新摘要')
+    })
+
+    afterEach(() => {
+      resetDb()
+      delete process.env.SUMMARY_API_KEY
+      vi.clearAllMocks()
+    })
+
+    it('增量：输入 = 旧摘要正文 + coveredToId 之后的新增消息（不回喂边界之前正文）', async () => {
+      insertMessages()
+      setSummaries([
+        {
+          id: 'entry-1',
+          createdAt: MSG_AT(200),
+          tokenCount: 5,
+          content: '旧摘要特征串',
+          coveredThrough: 200,
+          coveredToId: MSG_ID(200),
+          coveredToAt: MSG_AT(200),
+          coveredCount: 200,
+        },
+      ])
+
+      const result = await generateFullSummary('s-chain', 2000)
+
+      const prompt = lastPrompt()
+      expect(prompt).toContain('旧摘要特征串')
+      expect(prompt).toContain(MSG_BODY(201))
+      expect(prompt).toContain(MSG_BODY(500))
+      // 边界之前（含边界本身）的正文不得作为输入回喂
+      expect(prompt).not.toContain(MSG_BODY(200))
+      expect(prompt).not.toContain(MSG_BODY(1))
+      // 累计覆盖数 = 旧条目 200 + 新增 300
+      expect(result.coveredCount).toBe(TOTAL)
+      expect(result.coveredToId).toBe(MSG_ID(500))
+    })
+
+    it('自愈：旧条目只有 coveredThrough（无 coveredToId）→ 全量重读，早期消息不丢（>300 条亦全读）', async () => {
+      insertMessages()
+      setSummaries([
+        {
+          id: 'entry-legacy',
+          createdAt: MSG_AT(200),
+          tokenCount: 5,
+          content: '旧版摘要',
+          coveredThrough: 200,
+        },
+      ])
+
+      const result = await generateFullSummary('s-chain', 2000)
+
+      const prompt = lastPrompt()
+      // 第 1 条正文出现 = 分页串读读到了最早的 300 条之外
+      expect(prompt).toContain(MSG_BODY(1))
+      expect(prompt).toContain(MSG_BODY(TOTAL))
+      expect(result.coveredCount).toBe(TOTAL)
+      expect(result.coveredToId).toBe(MSG_ID(TOTAL))
+    })
+
+    it('边界消息被删 → continuingFrom=null：全量重读、不带旧摘要前缀、不写旧边界、coveredCount 重算', async () => {
+      // 仅 4 条，边界 m2 随后被删（模拟回退删除）——旧条目仍声称覆盖至 m2。
+      const stmt = db.prepare(
+        `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+         VALUES (?, 's-chain', 'user', ?, '[]', ?)`
+      )
+      for (let i = 1; i <= 4; i++) stmt.run(MSG_ID(i), MSG_BODY(i), MSG_AT(i))
+      setSummaries([
+        {
+          id: 'entry-1',
+          createdAt: MSG_AT(2),
+          tokenCount: 5,
+          content: '旧摘要特征串',
+          coveredThrough: 2,
+          coveredToId: MSG_ID(2),
+          coveredToAt: MSG_AT(2),
+          coveredCount: 2,
+        },
+      ])
+      db.prepare('DELETE FROM messages WHERE id = ?').run(MSG_ID(2))
+
+      const result = await generateFullSummary('s-chain', 2000)
+
+      const prompt = lastPrompt()
+      // 边界没命中 ⇒ 旧摘要不得作前缀，也不得写「覆盖至 #m2」
+      expect(prompt).not.toContain('旧摘要特征串')
+      expect(prompt).not.toContain(`覆盖至消息 #${MSG_ID(2)}`)
+      // 全量重读：存活消息一条不落
+      expect(prompt).toContain(MSG_BODY(1))
+      expect(prompt).toContain(MSG_BODY(3))
+      expect(prompt).toContain(MSG_BODY(4))
+      // 全量语义下计数从本次输入重算（不是 旧 coveredCount 2 + 3）
+      expect(result.coveredCount).toBe(3)
+      expect(result.coveredToId).toBe(MSG_ID(4))
+    })
+
+    it('边界元数据由读消息那一刻的末条确定（coveredToId/coveredToAt/coveredCount）', async () => {
+      insertMessages()
+
+      const result = await generateFullSummary('s-chain', 2000)
+
+      expect(result.summary).toBe('合并后的新摘要')
+      expect(result.coveredToId).toBe(MSG_ID(TOTAL))
+      expect(result.coveredToAt).toBe(MSG_AT(TOTAL))
+      expect(result.coveredCount).toBe(TOTAL)
+    })
+
+    it('无 API key → 空摘要 + 空边界（调用方据此走降级，不落假条目）', async () => {
+      insertMessages()
+      process.env.SUMMARY_API_KEY = ''
+
+      const result = await generateFullSummary('s-chain', 2000)
+
+      expect(result).toEqual({
+        summary: '',
+        coveredToId: null,
+        coveredToAt: null,
+        coveredCount: 0,
+      })
+      expect(chatComplete).not.toHaveBeenCalled()
     })
   })
 })

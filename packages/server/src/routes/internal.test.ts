@@ -64,6 +64,30 @@ const insertFixture = () => {
   ).run('session-1', '测试会话', JSON.stringify(['agent-store', 'agent-impl', 'agent-reviewer']))
 }
 
+/** 插一行会话消息：agentId null = 用户消息（agent 回复必须带 agentId）。
+ *  session-messages / db-query 两个端点的可见性用例共用同一夹具形态。 */
+const insertRow = (
+  id: string,
+  agentId: string | null,
+  role: 'user' | 'agent',
+  content: string,
+  mentions: string[],
+  createdAt: string
+) => {
+  const db = getDb()
+  if (agentId) {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, agent_id, role, content, mentions, created_at)
+       VALUES (?, 'session-1', ?, ?, ?, ?, ?)`
+    ).run(id, agentId, role, content, JSON.stringify(mentions), createdAt)
+  } else {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES (?, 'session-1', ?, ?, ?, ?)`
+    ).run(id, role, content, JSON.stringify(mentions), createdAt)
+  }
+}
+
 const VALID_TOKEN = 'token-abc-123'
 
 /** 合法请求体（发送者 = 实施猫，目标 = 店长——implementer 白名单 {store, reviewer} 内） */
@@ -764,6 +788,23 @@ describe('internal route-signals', () => {
         expect(JSON.parse(res.body).reason).toContain('column')
       })
 
+      it('sessions.running_summary 已摘出白名单（B-5）→ 条件引用该列 400，reason 不回显该列', async () => {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({
+            table: 'sessions',
+            conditions: [{ column: 'running_summary', op: '=', value: 'x' }],
+          }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(400)
+        const reason = JSON.parse(res.body).reason as string
+        expect(reason).toContain('column')
+        // 可诊断但不再把该列列进「可查列」清单（否则等于告诉模型换个姿势还能查）
+        expect(reason).not.toContain('running_summary')
+      })
+
       it('conditions op 非法 / value 非字符串拒', async () => {
         const badOp = await app.inject({
           method: 'POST',
@@ -831,7 +872,7 @@ describe('internal route-signals', () => {
     })
 
     describe('查询成功路径（200）', () => {
-      it('无条件查 messages → 最近在前（created_at DESC）+ total 全量计数', async () => {
+      it('无条件查 messages → 最近在前（created_at DESC）+ total 为可见全量', async () => {
         await mockActive()
         insertDbQueryFixture()
         const res = await app.inject({
@@ -843,12 +884,10 @@ describe('internal route-signals', () => {
         expect(res.statusCode).toBe(200)
         const body = JSON.parse(res.body)
         expect(body.ok).toBe(true)
-        expect(body.total).toBe(3)
-        expect(body.rows.map((r: { id: string }) => r.id)).toEqual([
-          'msg-recent',
-          'msg-mid',
-          'msg-old',
-        ])
+        // B-1：messages 表按上下文过滤。msg-mid 是店长的回复且未 @ 实施猫
+        //（非广播模式）⇒ 不可见；msg-old / msg-recent 是无 @ 的用户消息 ⇒ 可见。
+        expect(body.total).toBe(2)
+        expect(body.rows.map((r: { id: string }) => r.id)).toEqual(['msg-recent', 'msg-old'])
       })
 
       it('条件 AND 过滤 + LIKE 模糊匹配正确', async () => {
@@ -916,7 +955,7 @@ describe('internal route-signals', () => {
         expect(res.statusCode).not.toBe(200)
       })
 
-      it('limit 截断 + total 仍为全量', async () => {
+      it('limit 截断 + total 仍为可见全量', async () => {
         await mockActive()
         insertDbQueryFixture()
         const res = await app.inject({
@@ -929,7 +968,8 @@ describe('internal route-signals', () => {
         const body = JSON.parse(res.body)
         expect(body.rows).toHaveLength(1)
         expect(body.rows[0].id).toBe('msg-recent')
-        expect(body.total).toBe(3)
+        // 3 条匹配消息中 1 条不可见 ⇒ total = 2（不是 SQL 全量 3）
+        expect(body.total).toBe(2)
       })
 
       it('execution_logs 用 started_at DESC 排序（无 created_at 列）', async () => {
@@ -974,7 +1014,7 @@ describe('internal route-signals', () => {
         })
         expect(res.statusCode).toBe(200)
         expect(JSON.parse(res.body).total).toBe(0)
-        // 表未被 DROP——再查一次仍 200
+        // 表未被 DROP——再查一次仍 200（可见计数：msg-mid 对实施猫不可见）
         const res2 = await app.inject({
           method: 'POST',
           url: '/api/internal/db-query',
@@ -982,7 +1022,7 @@ describe('internal route-signals', () => {
           headers: { 'x-signal-token': VALID_TOKEN },
         })
         expect(res2.statusCode).toBe(200)
-        expect(JSON.parse(res2.body).total).toBe(3)
+        expect(JSON.parse(res2.body).total).toBe(2)
       })
 
       it('无命中 → 200 + rows: [] + total: 0（不报错）', async () => {
@@ -998,6 +1038,165 @@ describe('internal route-signals', () => {
         })
         expect(res.statusCode).toBe(200)
         expect(JSON.parse(res.body)).toEqual({ ok: true, rows: [], total: 0 })
+      })
+    })
+
+    describe('messages 可见性收敛（B-1：查询不得绕过上下文隔离）', () => {
+      /** 验收 A/C 共用数据（新→旧）：
+       *  u1 用户定向吐槽猫 / a1 吐槽猫回复未 @ 实施猫 / u3 用户定向实施猫 /
+       *  u2 用户广播 / a2 实施猫自己的回复 */
+      const insertVisibilityFixture = () => {
+        insertRow('b1-u1', null, 'user', '只对吐槽猫说', ['吐槽猫'], '2026-09-05 10:05:00')
+        insertRow('b1-a1', 'agent-reviewer', 'agent', '吐槽猫的回复', [], '2026-09-05 10:04:00')
+        insertRow('b1-u3', null, 'user', '对实施猫说', ['实施猫'], '2026-09-05 10:03:00')
+        insertRow('b1-u2', null, 'user', '广播消息', [], '2026-09-05 10:02:00')
+        insertRow('b1-a2', 'agent-impl', 'agent', '实施猫自己的回复', [], '2026-09-05 10:01:00')
+        // B-3 契约 1：system 通告不是对话，不进「本猫可见消息」。放最新一条——
+        // 若候选 SQL 漏掉 `role != 'system'`，它会排在结果首位、下面各用例立刻转红。
+        getDb()
+          .prepare(
+            `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+             VALUES ('b1-sys', 'session-1', 'system', '重启完成通知', '[]', '2026-09-05 10:06:00')`
+          )
+          .run()
+      }
+
+      it('A 隔离：rows 恰为 u2/u3/a2，不含 u1/a1/sys，total=3', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({ table: 'messages', limit: 50 }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        const body = JSON.parse(res.body)
+        const ids = body.rows.map((r: { id: string }) => r.id)
+        expect(ids).toEqual(['b1-u3', 'b1-u2', 'b1-a2'])
+        expect(ids).not.toContain('b1-u1')
+        expect(ids).not.toContain('b1-a1')
+        expect(ids).not.toContain('b1-sys')
+        expect(body.total).toBe(3)
+      })
+
+      it('B limit=1 → 返回最新可见那条（u3），不返回空页', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({ table: 'messages', limit: 1 }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        const body = JSON.parse(res.body)
+        // 最新两条（u1/a1）都不可见；若 SQL 先 LIMIT 再过滤，此处会是空页。
+        expect(body.rows.map((r: { id: string }) => r.id)).toEqual(['b1-u3'])
+        expect(body.total).toBe(3)
+      })
+
+      it('C 广播模式：其他猫回复可见（a1 打开）；定向用户消息 u1 仍按隔离规则不可见', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        getDb().prepare(`UPDATE sessions SET broadcast_mode = 1 WHERE id = 'session-1'`).run()
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({ table: 'messages', limit: 50 }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        const body = JSON.parse(res.body)
+        // ⚠️ 派活单验收 C 写「返回 5 条全部」，与契约 2 指定的 getRelevantMessages
+        // 不变量冲突：广播只打开**其他猫的回复**，定向用户消息（u1 @ 的是吐槽猫）
+        // 始终不可见。按契约 2 实现，此处如实断言 4 条，并把该验收差异上报裁决。
+        expect(body.rows.map((r: { id: string }) => r.id)).toEqual([
+          'b1-a1',
+          'b1-u3',
+          'b1-u2',
+          'b1-a2',
+        ])
+        expect(body.rows.map((r: { id: string }) => r.id)).not.toContain('b1-u1')
+        expect(body.total).toBe(4)
+      })
+
+      it('D 跨会话条件 → 400 且 reason 含「当前执行会话」；同会话条件视为重复 → 结果一致', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        const foreign = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({
+            table: 'messages',
+            conditions: [{ column: 'session_id', op: '=', value: 'session-other' }],
+          }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(foreign.statusCode).toBe(400)
+        expect(JSON.parse(foreign.body).reason).toContain('当前执行会话')
+
+        const same = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({
+            table: 'messages',
+            conditions: [{ column: 'session_id', op: '=', value: 'session-1' }],
+          }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(same.statusCode).toBe(200)
+        expect(JSON.parse(same.body).rows.map((r: { id: string }) => r.id)).toEqual([
+          'b1-u3',
+          'b1-u2',
+          'b1-a2',
+        ])
+      })
+
+      it('C session_id 条件只接受 =：非 =（> / LIKE）→ 400 且 reason 明写只接受 =', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        for (const op of ['>', 'LIKE'] as const) {
+          const res = await app.inject({
+            method: 'POST',
+            url: '/api/internal/db-query',
+            payload: qBody({
+              table: 'messages',
+              conditions: [{ column: 'session_id', op, value: 'session-1' }],
+            }),
+            headers: { 'x-signal-token': VALID_TOKEN },
+          })
+          expect(res.statusCode).toBe(400)
+          expect(JSON.parse(res.body).reason).toContain('只接受 =')
+        }
+      })
+
+      it('E total = 过滤后可见匹配数（1 条不可见 + 2 条可见 → 2，不是 SQL 全量 3）', async () => {
+        await mockActive()
+        insertDbQueryFixture()
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({ table: 'messages', limit: 50 }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        const body = JSON.parse(res.body)
+        expect(body.rows.map((r: { id: string }) => r.id)).toEqual(['msg-recent', 'msg-old'])
+        expect(body.total).toBe(2)
+      })
+
+      it('H 活跃流存在但 caller 不在 agents 表 → 404（fail-closed）', async () => {
+        await mockActive()
+        insertVisibilityFixture()
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/db-query',
+          payload: qBody({ table: 'messages', agentId: 'agent-ghost' }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(404)
+        expect(JSON.parse(res.body).reason).toContain('不存在')
       })
     })
   })
@@ -1420,10 +1619,12 @@ describe('internal route-signals', () => {
         },
         { kind: 'text', content: '这是正文' },
       ]
+      // mentions 带「实施猫」：店长回复 @ 了调用方 → 按可见性规则对实施猫可见
+      //（A-2 起回读在返回前闭合上下文过滤，无 @ 的其他猫回复不再可见）
       db.prepare(
         `INSERT INTO messages (id, session_id, agent_id, role, content, mentions, segments, created_at)
-         VALUES ('msg-reply-1', ?, 'agent-store', 'agent', '这是正文', '[]', ?, '2026-09-01 10:00:00')`
-      ).run('session-1', JSON.stringify(segs))
+         VALUES ('msg-reply-1', ?, 'agent-store', 'agent', '这是正文', ?, ?, '2026-09-01 10:00:00')`
+      ).run('session-1', JSON.stringify(['实施猫']), JSON.stringify(segs))
       db.prepare(
         `INSERT INTO messages (id, session_id, role, content, mentions, images, created_at)
          VALUES ('msg-user-1', ?, 'user', '看图', '[]', ?, '2026-09-01 09:00:00')`
@@ -1671,6 +1872,124 @@ describe('internal route-signals', () => {
         })
         expect(res.statusCode).toBe(200)
         expect(JSON.parse(res.body)).toEqual({ ok: true, messages: [], total: 0 })
+      })
+    })
+
+    describe('可见性过滤（A-2：回读不得绕过上下文隔离）', () => {
+      it('实施猫读不到「用户只 @ 吐槽猫」与「吐槽猫未 @ 实施猫的回复」；广播模式打开回复可见性', async () => {
+        await mockActive()
+        insertRow('vi-user-b', null, 'user', '只对吐槽猫说', ['吐槽猫'], '2026-09-02 10:00:00')
+        insertRow(
+          'vi-reviewer',
+          'agent-reviewer',
+          'agent',
+          '吐槽猫的回复',
+          [],
+          '2026-09-02 09:00:00'
+        )
+        insertRow('vi-broadcast', null, 'user', '广播消息', [], '2026-09-02 08:00:00')
+
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/session-messages',
+          payload: smBody(),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        // 定向用户消息与其他猫未 @ 本猫的回复均不可见；只剩无 @ 的广播用户消息
+        expect(JSON.parse(res.body).messages.map((m: any) => m.messageId)).toEqual(['vi-broadcast'])
+
+        // 广播模式：**其他猫的回复**打开可见性；定向用户消息仍按隔离规则隐藏
+        //（与 AGENTS.md「上下文过滤」一致——广播只作用于 agent 回复）
+        getDb().prepare(`UPDATE sessions SET broadcast_mode = 1 WHERE id = 'session-1'`).run()
+        const res2 = await app.inject({
+          method: 'POST',
+          url: '/api/internal/session-messages',
+          payload: smBody(),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(JSON.parse(res2.body).messages.map((m: any) => m.messageId)).toEqual([
+          'vi-reviewer',
+          'vi-broadcast',
+        ])
+      })
+
+      it('过滤后候选不足一页 → 用最旧行游标继续向更早翻，不返回空批次', async () => {
+        await mockActive()
+        // 新→旧：4 条对实施猫不可见，最后一条是自己可见的旧回复
+        insertRow('pg-a1', null, 'user', 'A1 定向吐槽猫', ['吐槽猫'], '2026-09-03 10:05:00')
+        insertRow(
+          'pg-a2',
+          'agent-store',
+          'agent',
+          'A2 店长回复未 @ 实施猫',
+          [],
+          '2026-09-03 10:04:00'
+        )
+        insertRow('pg-a3', null, 'user', 'A3 定向店长', ['店长'], '2026-09-03 10:03:00')
+        insertRow(
+          'pg-a4',
+          'agent-reviewer',
+          'agent',
+          'A4 吐槽猫回复未 @ 实施猫',
+          [],
+          '2026-09-03 10:02:00'
+        )
+        insertRow('pg-a5', null, 'user', 'A5 定向吐槽猫', ['吐槽猫'], '2026-09-03 10:01:00')
+        insertRow(
+          'pg-visible',
+          'agent-impl',
+          'agent',
+          '实施猫自己的旧回复',
+          [],
+          '2026-09-03 10:00:00'
+        )
+
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/session-messages',
+          payload: smBody({ limit: 2 }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        const body = JSON.parse(res.body)
+        // 前两页候选全被过滤时不能提前返回空页，须继续翻到更早的可见消息
+        expect(body.messages.map((m: any) => m.messageId)).toEqual(['pg-visible'])
+        expect(body.total).toBe(1)
+      })
+
+      it('确无可见消息 → 空数组（不是被过滤截断的假空页）', async () => {
+        await mockActive()
+        insertRow('nv-user', null, 'user', '只对吐槽猫说', ['吐槽猫'], '2026-09-04 10:00:00')
+        insertRow(
+          'nv-reviewer',
+          'agent-reviewer',
+          'agent',
+          '吐槽猫的回复',
+          [],
+          '2026-09-04 09:00:00'
+        )
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/session-messages',
+          payload: smBody(),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(200)
+        expect(JSON.parse(res.body)).toEqual({ ok: true, messages: [], total: 0 })
+      })
+
+      it('H 活跃流存在但 caller 不在 agents 表 → 404（fail-closed）', async () => {
+        await mockActive()
+        insertRow('h-user', null, 'user', '广播消息', [], '2026-09-04 10:00:00')
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/internal/session-messages',
+          payload: smBody({ agentId: 'agent-ghost' }),
+          headers: { 'x-signal-token': VALID_TOKEN },
+        })
+        expect(res.statusCode).toBe(404)
+        expect(JSON.parse(res.body).reason).toContain('不存在')
       })
     })
   })

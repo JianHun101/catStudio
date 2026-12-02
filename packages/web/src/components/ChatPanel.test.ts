@@ -1,11 +1,13 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { nextTick } from 'vue'
 import source from './ChatPanel.vue?raw'
 import statusLabelSource from './AgentStatusLabel.vue?raw'
+import designTokens from '../../index.html?raw'
 import ChatPanel from './ChatPanel.vue'
 import { useChatStore } from '@/stores/chat'
+import { api } from '@/composables/useApi'
 import { renderMarkdown } from '@/utils/markdown'
 import type { Message, StreamSegment } from '@cat-study/shared'
 
@@ -241,7 +243,7 @@ describe('ChatPanel 80% 告警横幅（阈值来自配置）', () => {
     // 静态源断言锚定 sticky 实现（同文件既有 ?raw 范式）；背景实底防滚动文字透出
     expect(source).toMatch(/\.context-warning-banner[\s\S]{0,160}position: sticky/)
     expect(source).toMatch(/position: sticky;\s*top: 0;\s*z-index: 10/)
-    expect(source).toMatch(/\.context-warning-banner[\s\S]{0,300}var\(--bg-deep\)/)
+    expect(source).toMatch(/\.context-warning-banner[\s\S]{0,300}var\(--bg-paper\)/)
   })
 
   it('横幅文案含告警线/交接线占位（warnThreshold/handoffThreshold 来自 store.contextConfig）', () => {
@@ -282,7 +284,7 @@ describe('ChatPanel 交接失败横幅（HANDOFF_FAILED 可见化——单 A ser
     expect(bannerBlock![0]).toContain('position: sticky')
     expect(bannerBlock![0]).toContain('top: 0')
     expect(bannerBlock![0]).toContain('z-index: 10')
-    expect(bannerBlock![0]).toContain('var(--bg-deep)')
+    expect(bannerBlock![0]).toContain('var(--bg-paper)')
     expect(bannerBlock![0]).toContain('var(--accent-red)')
   })
 
@@ -355,7 +357,7 @@ describe('ChatPanel 计时上气泡 footer + 占位气泡（票②）', () => {
   })
 
   it('占位气泡：replyTimers 有 / typingStates 无 的 agent 渲染 streaming 同款虚线气泡 + 停止按钮 + 计时', () => {
-    // 数据源判据：有计时锚点（执行在跑）且无流式条目（headless 整轮 / 首 chunk 前 / A2A）
+    // 数据源判据：有计时锚点（执行在跑）且无流式条目（首个 chunk 前 / A2A）
     expect(source).toContain('const placeholderTimers = computed(')
     expect(source).toContain('if (store.typingStates.has(agentId)) continue')
     // 复用 .message.streaming 视觉语言（虚线边框）——零新增容器样式
@@ -748,13 +750,219 @@ describe('ChatPanel 思考框内跟进（观测 .stream-fold-inner 尺寸 + 三�
     const innerBlock = source.match(/\.stream-fold-inner \{[\s\S]*?\n\}/)
     expect(innerBlock).toBeTruthy()
     expect(innerBlock![0]).toContain('flex-direction: column')
-    expect(innerBlock![0]).toContain('gap: 5px')
+    // B·改：条目间隙统一收到 4px（工具行靠色块边界分开，不靠线）
+    expect(innerBlock![0]).toContain('gap: 4px')
     const innerChild = source.match(/\.stream-fold-inner > \* \{[\s\S]*?\n\}/)
     expect(innerChild).toBeTruthy()
     expect(innerChild![0]).toContain('flex-shrink: 0')
-    // base 的 gap 仍是历史路径（不套包裹层）的承重项，不能顺手删
+    // base 的 gap 仍是历史路径（不套包裹层）的承重项，不能顺手删（值随 B·改同为 4px）
     const baseBlock = source.match(/\.stream-fold-body \{[\s\S]*?\n\}/)
-    expect(baseBlock![0]).toContain('gap: 5px')
+    expect(baseBlock![0]).toContain('gap: 4px')
+  })
+})
+
+// ─── 主消息区贴底（尺寸观测：覆盖迟到增长，不再穷举事件源）────────────────────
+describe('ChatPanel 主消息区贴底（观测 .chat-messages-inner 尺寸 + 三不变量）', () => {
+  // 观测**定点**记录：本组承重的一条正是「RO observe 的是内容元素而非滚动容器」
+  // （容器 clientHeight 被视口钉死，观测它 RO 永不触发）
+  const observed: Element[] = []
+  const roCallbacks: ResizeObserverCallback[] = []
+  const rafQueue: FrameRequestCallback[] = []
+
+  class RecordingRO {
+    constructor(cb: ResizeObserverCallback) {
+      roCallbacks.push(cb)
+    }
+    observe(el: Element): void {
+      observed.push(el)
+    }
+    unobserve(): void {}
+    disconnect(): void {}
+  }
+
+  // 模块级 beforeEach 已装 scrollTo 桩 + pinia；本组再补可控 RO / 可控 rAF。
+  // rAF 用**队列**而非「同步执行回调」：同步执行会让组件的
+  // `msgStickRaf = requestAnimationFrame(...)` 在回调把 msgStickRaf 归零**之后**才赋值，
+  // 节流位卡死、其后每次触发都被误吞。
+  beforeEach(() => {
+    observed.length = 0
+    roCallbacks.length = 0
+    rafQueue.length = 0
+    vi.stubGlobal('ResizeObserver', RecordingRO)
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => {
+      rafQueue.push(cb)
+      return rafQueue.length
+    })
+    vi.stubGlobal('cancelAnimationFrame', () => {})
+  })
+
+  // 卸载放 afterEach、不放用例末尾：用例中途断言失败会跳过尾部 unmount，泄漏的组件实例
+  // 会在后续**无关**的 describe 里继续跑 watcher/timer（实测：让位用例失败即级联打红
+  // M1 的 A4 记忆引用批量口）。清理必须走「失败路径也执行」的那条。
+  let activeWrapper: VueWrapper | null = null
+
+  afterEach(() => {
+    activeWrapper?.unmount()
+    activeWrapper = null
+    vi.unstubAllGlobals()
+  })
+
+  /** 排空 rAF 队列——写侧把滚动写推迟到下一帧（避免 RO loop 告警），故断言前须显式推进 */
+  function flushRaf(): void {
+    rafQueue.splice(0).forEach((cb) => cb(0))
+  }
+
+  function setupSession(): void {
+    const store = useChatStore()
+    store.sessions = [{ id: 's1', title: 't', agentIds: ['a1'], broadcastMode: false } as never]
+    store.activeSessionId = 's1'
+    store.agents = [
+      { id: 'a1', name: 'ds猫', avatar: '🐱', role: 'implementer', llmModel: 'm' } as never,
+    ]
+    store.messages = [
+      {
+        id: 'm1',
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: '正文 1',
+        mentions: [],
+        createdAt: '2026-09-22T00:00:00Z',
+      },
+      {
+        id: 'm2',
+        sessionId: 's1',
+        agentId: 'a1',
+        role: 'agent',
+        content: '正文 2',
+        mentions: [],
+        createdAt: '2026-09-22T00:00:01Z',
+      },
+    ] as never
+  }
+
+  async function mountPanel(): Promise<VueWrapper> {
+    const wrapper = mount(ChatPanel, {
+      props: { leftSidebarOpen: true },
+      global: { stubs: { Teleport: true } },
+    })
+    activeWrapper = wrapper
+    await nextTick()
+    return wrapper
+  }
+
+  /**
+   * jsdom 无布局：scrollHeight/clientHeight 恒 0 ⇒ distToBottom 恒 0、判据恒「在底部」，
+   * 「让位」分支根本到不了。故按用例把几何读数显式钉到实例上（getter 可重定义）。
+   */
+  function pinGeometry(
+    wrapper: VueWrapper,
+    scrollHeight: number,
+    clientHeight: number
+  ): HTMLElement {
+    const el = wrapper.find('.chat-messages-wrapper').element as HTMLElement
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, value: scrollHeight })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, value: clientHeight })
+    return el
+  }
+
+  function scrollToSpy(): ReturnType<typeof vi.fn> {
+    return Element.prototype.scrollTo as unknown as ReturnType<typeof vi.fn>
+  }
+
+  it('AC2 观测接线（行为）：RO observe 的是内层内容元素，不是滚动容器', async () => {
+    setupSession()
+    const wrapper = await mountPanel()
+    expect(observed).toContain(wrapper.find('.chat-messages-inner').element)
+    expect(observed).not.toContain(wrapper.find('.chat-messages-wrapper').element)
+  })
+
+  it('AC2 观测接线（静态源）：ref 挂内层 + 观测随元素生命周期建立/拆除', () => {
+    expect(source).toContain('const messagesInner = ref<HTMLElement>()')
+    expect(source).toContain(
+      '<div ref="messagesInner" class="chat-messages-inner" aria-live="polite">'
+    )
+    expect(source).toContain('msgStickRo = new ResizeObserver(() => scheduleMsgStick())')
+    expect(source).toContain('msgStickRo.observe(el)')
+    // 反向锚：不得观测滚动容器（容器 clientHeight 被视口钉死 ⇒ RO 永不触发）
+    expect(source).not.toContain('observe(chatContainer')
+  })
+
+  it('写侧只读 sticky 位：RO 路径不改写滚动位置判据（唯一更新口仍是真滚动）', () => {
+    const block = source.match(/function stickMessagesToBottom\(\): void \{[\s\S]*?\n\}/)
+    expect(block).toBeTruthy()
+    expect(block![0]).not.toContain('isAtBottom.value =')
+    expect(block![0]).toContain('if (!isAtBottom.value) return')
+    expect(block![0]).toContain("el.scrollTo({ top: el.scrollHeight, behavior: 'auto' })")
+  })
+
+  it('AC1 跟随：在底部时内容元素尺寸增长 → 贴底写回（且不阻塞 RO 回调）', async () => {
+    setupSession()
+    const wrapper = await mountPanel()
+    pinGeometry(wrapper, 300, 300) // dist 0 < 40 ⇒ sticky 位保持「在底部」
+    const scrollTo = scrollToSpy()
+    scrollTo.mockClear()
+
+    roCallbacks[0]([], {} as ResizeObserver)
+    // 写侧推迟到下一帧：RO 回调本身不写滚动（同帧回写会触发 RO loop 告警）
+    expect(scrollTo).not.toHaveBeenCalled()
+    flushRaf()
+    expect(scrollTo).toHaveBeenCalledWith({ top: 300, behavior: 'auto' })
+  })
+
+  it('AC1 让位：用户滚上去后尺寸再增长 → 不抢滚动条', async () => {
+    setupSession()
+    const wrapper = await mountPanel()
+    pinGeometry(wrapper, 1000, 300) // dist 700 ≥ 40
+    await wrapper.find('.chat-messages-wrapper').trigger('scroll') // 真滚动是 sticky 位唯一更新口
+    const scrollTo = scrollToSpy()
+    scrollTo.mockClear()
+
+    roCallbacks[0]([], {} as ResizeObserver)
+    flushRaf()
+    expect(scrollTo).not.toHaveBeenCalled()
+  })
+
+  it('AC1 复位：滚回底部后尺寸再增长 → 恢复跟随', async () => {
+    setupSession()
+    const wrapper = await mountPanel()
+    pinGeometry(wrapper, 1000, 300)
+    await wrapper.find('.chat-messages-wrapper').trigger('scroll') // I2 让位
+    pinGeometry(wrapper, 300, 300)
+    await wrapper.find('.chat-messages-wrapper').trigger('scroll') // I3 复位
+    const scrollTo = scrollToSpy()
+    scrollTo.mockClear()
+
+    roCallbacks[0]([], {} as ResizeObserver)
+    flushRaf()
+    expect(scrollTo).toHaveBeenCalledWith({ top: 300, behavior: 'auto' })
+  })
+
+  it('rAF 节流（行为）：同帧内多次尺寸触发只写一次滚动（迟到增长常成簇到达）', async () => {
+    setupSession()
+    const wrapper = await mountPanel()
+    pinGeometry(wrapper, 300, 300)
+    const scrollTo = scrollToSpy()
+    scrollTo.mockClear()
+
+    roCallbacks[0]([], {} as ResizeObserver)
+    roCallbacks[0]([], {} as ResizeObserver)
+    roCallbacks[0]([], {} as ResizeObserver)
+    flushRaf()
+    expect(scrollTo).toHaveBeenCalledTimes(1)
+  })
+
+  it('rAF 节流与卸载清理的接线（静态源）：节流位 + 组件卸载时取消在途 rAF、断观测', () => {
+    expect(source).toContain('let msgStickRaf = 0')
+    expect(source).toContain('msgStickRaf = requestAnimationFrame(')
+    expect(source).toContain('cancelAnimationFrame(msgStickRaf)')
+    expect(source).toContain('msgStickRo?.disconnect()')
+  })
+
+  it('AC3 既有事件源 watch 全保留：RO 只补尺寸增长，指示器语义不迁移', () => {
+    expect(source).toContain('watch(lastMessageId, async () => {')
+    expect(source).toContain('newMessageCount.value++')
+    expect(source).toContain('setTimeout(() => scrollToBottom(), 50)')
   })
 })
 
@@ -1447,6 +1655,10 @@ describe('T1 同会话回退', () => {
       if (url.includes('/rollback')) {
         return { ok: true, messageId: 'm2', removedIds: ['m3', 'm4'], removedCount: 2 }
       }
+      // T6：回退成功后 store 会重拉会话列表（行内时间），这里给回当前列表而不是记忆对象
+      if (url.includes('/sessions') && !url.includes('/sessions/')) {
+        return store.sessions
+      }
       // 记忆引用批量口：给存活的 agent 消息 m2 一条命中
       return {
         m2: {
@@ -1629,5 +1841,740 @@ describe('T2 气泡 ⚙ trace（跳页预选 / 权威回退 / 找不到就不静
     await nextTick()
 
     expect(scrollIntoView).toHaveBeenCalledTimes(2)
+  })
+})
+
+// ─── 消息时间戳按日分级（格式逻辑已收成 utils/time.ts 单源）───────────────────
+describe('消息时间戳按日分级（fmtMsgTime / fmtDateSep 单源）', () => {
+  /** 本地时刻 → 「服务端存的 UTC 串」形态（与 `time.test.ts` 同款构造：从本地 Date 派生） */
+  const isoAt = (y: number, mo: number, d: number, h: number, mi: number) =>
+    new Date(y, mo - 1, d, h, mi).toISOString()
+
+  it('AC4 · 格式化逻辑不在本组件：无本地 function formatTime( / formatDate(', () => {
+    // R5 起「时间口径唯一真相源 = utils/time.ts」；重新内联一份即分叉（同规则两处措辞，
+    // 改一处漏一处）——本断言防的就是那次回退。
+    expect(source).not.toMatch(/function\s+formatTime\s*\(/)
+    expect(source).not.toMatch(/function\s+formatDate\s*\(/)
+    expect(source).toContain("from '@/utils/time'")
+  })
+
+  it('分档参照时刻整轮取一次（不逐条 new Date()，防同一屏出现两个基准）', () => {
+    expect(source).toContain('const now = new Date()')
+    expect(source).toContain('fmtMsgTime(msg.createdAt, now)')
+    expect(source).toContain('fmtDateSep(msg.createdAt, now)')
+  })
+
+  describe('AC5 · 挂载级：混合日期消息的 DOM 读数', () => {
+    const T0 = (() => {
+      const d = new Date(2026, 9, 13, 12, 0)
+      return d.getTime()
+    })()
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.setSystemTime(T0)
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(() =>
+          Promise.resolve(
+            new Response('{}', { status: 200, headers: { 'Content-Type': 'application/json' } })
+          )
+        )
+      )
+      setActivePinia(createPinia())
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    })
+
+    it('今天 → 仅 `HH:mm`；昨天 → `昨天 HH:mm`；跨年 → `YYYY年M月D日 HH:mm`', async () => {
+      const store = useChatStore()
+      store.sessions = [{ id: 's1', title: 'ts', agentIds: ['a1'], broadcastMode: false } as never]
+      store.activeSessionId = 's1'
+      store.agents = [{ id: 'a1', name: 'ds猫', avatar: '🐱', role: 'implementer' } as never]
+      store.messages = [
+        {
+          id: 'today',
+          sessionId: 's1',
+          agentId: 'a1',
+          role: 'agent',
+          content: '今天',
+          mentions: [],
+          createdAt: isoAt(2026, 10, 13, 9, 5),
+        },
+        {
+          id: 'yest',
+          sessionId: 's1',
+          agentId: null,
+          role: 'user',
+          content: '昨天',
+          mentions: [],
+          createdAt: isoAt(2026, 10, 12, 23, 59),
+        },
+        {
+          id: 'old',
+          sessionId: 's1',
+          agentId: 'a1',
+          role: 'agent',
+          content: '跨年',
+          mentions: [],
+          createdAt: isoAt(2025, 6, 15, 10, 0),
+        },
+      ] as never
+
+      const wrapper = mount(ChatPanel, {
+        props: { leftSidebarOpen: true },
+        global: { stubs: { Teleport: true } },
+      })
+      await nextTick()
+
+      // 顺序断言（不是集合断言）：今天那条**不带任何日期前缀**是本票的核心可证伪点
+      expect(wrapper.findAll('.msg-time').map((t) => t.text())).toEqual([
+        '09:05',
+        '昨天 23:59',
+        '2025年6月15日 10:00',
+      ])
+      wrapper.unmount()
+    })
+
+    it('分隔线同日同修：跨年那条的分隔线带年份（旧 formatDate 只到 `M月D日`）', async () => {
+      const store = useChatStore()
+      store.sessions = [{ id: 's1', title: 'ts', agentIds: ['a1'], broadcastMode: false } as never]
+      store.activeSessionId = 's1'
+      store.agents = [{ id: 'a1', name: 'ds猫', avatar: '🐱', role: 'implementer' } as never]
+      store.messages = [
+        {
+          id: 'old1',
+          sessionId: 's1',
+          agentId: null,
+          role: 'user',
+          content: '一',
+          mentions: [],
+          createdAt: isoAt(2025, 6, 15, 10, 0),
+        },
+        {
+          id: 'old2',
+          sessionId: 's1',
+          agentId: null,
+          role: 'user',
+          content: '二',
+          mentions: [],
+          createdAt: isoAt(2025, 6, 15, 11, 0),
+        },
+      ] as never
+
+      const wrapper = mount(ChatPanel, {
+        props: { leftSidebarOpen: true },
+        global: { stubs: { Teleport: true } },
+      })
+      await nextTick()
+
+      // 首条必出分隔线；同日第二条不再出 ⇒ 恰一条，且带年份
+      const seps = wrapper.findAll('.date-separator')
+      expect(seps).toHaveLength(1)
+      expect(seps[0].text()).toBe('2025年6月15日')
+      wrapper.unmount()
+    })
+  })
+})
+
+// ─── B·改 面板层 · 中栏线纪律（票② 2.2 / AC6）────────────────────────────
+describe('ChatPanel B·改 中栏：线降级为色带/淡底，输入板是唯一保留线框的交互面', () => {
+  it('AC6 输入板：保留线框（交互线）+ 默认 2 行高 + 随内容长高', () => {
+    // 结构：textarea 与按钮同属一块输入板（不再是 textarea 与按钮并排的裸行）
+    expect(source).toContain('class="input-plate"')
+    const plate = /\.input-plate\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(plate).toMatch(/border:\s*1px solid var\(--line-interactive\)/)
+    expect(plate).toMatch(/min-height:\s*104px/)
+    expect(plate).toMatch(/padding:\s*13px 14px 10px/)
+    // 聚焦有可辨环（暖色环，不是另一条灰线）
+    expect(source).toContain('.input-plate:focus-within')
+    expect(source).toContain('box-shadow: 0 0 0 3px rgba(180, 130, 80, 0.1)')
+
+    // 默认 2 行、可长高：rows=2 + autoGrow 归零重读 scrollHeight
+    expect(source).toContain('rows="2"')
+    expect(source).toContain('function autoGrow')
+    expect(source).toContain("ta.style.height = 'auto'")
+    expect(source).toContain('Math.min(ta.scrollHeight, cap)')
+    // textarea 自身无边框（线框归整块板，不出现两个同心矩形）
+    const ta = /\.chat-input \s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(ta).toMatch(/border:\s*none/)
+    expect(ta).toMatch(/min-height:\s*44px/)
+    // 8 行封顶：上限只在 CSS 写一次，autoGrow 读的就是它
+    expect(ta).toMatch(/max-height:\s*172px/)
+  })
+
+  it('autoGrow 行为：读 CSS max-height 钳制（300→172、120→120、none 不钳制）', async () => {
+    // 有活跃会话，否则 textarea 是 disabled，输入事件不驱动 v-model
+    const store = useChatStore()
+    store.sessions = [{ id: 's1', title: 'ts', agentIds: [], broadcastMode: false } as never]
+    store.activeSessionId = 's1'
+    const wrapper = mount(ChatPanel, {
+      props: { leftSidebarOpen: true },
+      global: { stubs: { Teleport: true } },
+    })
+    const ta = wrapper.find('textarea.chat-input').element as HTMLTextAreaElement
+    expect(ta).toBeTruthy()
+
+    // 只把 getComputedStyle 的 maxHeight 换掉（其余属性走真实现）——jsdom 无布局，
+    // scrollHeight 恒 0，故逐例用 defineProperty 注入内容高度。
+    const realGetComputedStyle = window.getComputedStyle.bind(window)
+    let cap = '172px'
+    window.getComputedStyle = new Proxy(realGetComputedStyle, {
+      apply(target, thisArg, args: [Element, string?]) {
+        const style = Reflect.apply(target, thisArg, args) as CSSStyleDeclaration
+        return new Proxy(style, {
+          get(t, prop) {
+            if (prop === 'maxHeight') return cap
+            const v = Reflect.get(t, prop)
+            return typeof v === 'function' ? v.bind(t) : v
+          },
+        })
+      },
+    }) as typeof window.getComputedStyle
+
+    /** 输入一个「新值」触发 v-model → watch(input) → nextTick(autoGrow)，return inline height */
+    async function growWith(nextValue: string, scroll: number): Promise<string> {
+      Object.defineProperty(ta, 'scrollHeight', { configurable: true, value: scroll })
+      ta.value = nextValue
+      await wrapper.find('textarea.chat-input').trigger('input')
+      await nextTick()
+      await nextTick()
+      return ta.style.height
+    }
+
+    try {
+      // 超过上限 → 钳到 172（8 行封顶，超出部分框内滚动）
+      expect(await growWith('a', 300)).toBe('172px')
+      // 未到上限 → 跟随内容高度
+      expect(await growWith('ab', 120)).toBe('120px')
+      // 上限解析不出（none）→ 不钳制
+      cap = 'none'
+      expect(await growWith('abc', 300)).toBe('300px')
+    } finally {
+      window.getComputedStyle = realGetComputedStyle
+      wrapper.unmount()
+    }
+  })
+
+  it('AC6 发送按钮移到输入板右下角（板内 input-bar 之后）', () => {
+    const bar = source.indexOf('class="input-bar"')
+    const send = source.indexOf('class="btn-send"')
+    expect(bar).toBeGreaterThan(-1)
+    expect(send).toBeGreaterThan(bar)
+    expect(source).toContain('class="input-bar-spacer"')
+  })
+
+  it('气泡去边框：agent 白底 + 极轻阴影、user 暖底；流式/占位虚线保留', () => {
+    const bubble = /\.chat-panel \.msg-bubble\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(bubble).toMatch(/border:\s*none/)
+    expect(bubble).toMatch(/box-shadow: var\(--ui-shadow-card\)/)
+    const userBubble =
+      /\.chat-panel \.message\.user \.msg-bubble\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(userBubble).toMatch(/border:\s*none/)
+    expect(userBubble).toContain('var(--accent-msg-bg)')
+    // 流式/占位气泡是运行态标识，虚线视觉语言保留（不是结构分割线）
+    expect(source).toContain('.chat-panel .message.streaming .msg-bubble')
+    expect(source).toContain('1px dashed')
+  })
+
+  it('头行与输入区上方无硬切线（结构线 0 条）', () => {
+    const header = /\.chat-header\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(header).toMatch(/border-bottom:\s*none/)
+    const inputArea = /\.chat-input-area\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(inputArea).toMatch(/border-top:\s*none/)
+    expect(inputArea).toContain('linear-gradient')
+  })
+
+  it('思考块：去重描边改极淡底（0.06–0.08 档）', () => {
+    const thinking = /\.chat-panel \.thinking-block\s*\{([^}]*)\}/.exec(source)?.[1] ?? ''
+    expect(thinking).toMatch(/border:\s*1px solid var\(--line-partition\)/)
+    expect(thinking).toContain('background: var(--ui-accent-wash)')
+    // 旧的重描边值退役
+    expect(thinking).not.toContain('rgba(180, 160, 140, 0.3)')
+  })
+
+  it('线 token 单源：统一吃 index.html 三档，且三档各有消费者', () => {
+    // 分区线（思考块外框/内部分隔）、交互线（输入板/展开态）、状态档（输入板 hover）
+    expect(source).toContain('border: 1px solid var(--line-partition)')
+    expect(source).toContain('border: 1px solid var(--line-interactive)')
+    expect(source).toContain('border-color: var(--line-interactive-strong)')
+  })
+})
+
+// ─── C-1 消息流懒加载接线（向上滚触发 / 锚定 / 状态条 / 日期分隔不吸顶）──────────────
+describe('C-1 消息流懒加载', () => {
+  let wrapper: VueWrapper | null = null
+
+  beforeEach(() => {
+    setActivePinia(createPinia())
+    vi.spyOn(api, 'getSessionMessages').mockResolvedValue([])
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+    vi.restoreAllMocks()
+  })
+
+  /** 分页口替身（mock 边界 = 网络） */
+  const loadSpy = () => vi.mocked(api.getSessionMessages)
+
+  function setup(count = 2): ReturnType<typeof useChatStore> {
+    const store = useChatStore()
+    store.sessions = [{ id: 's1', title: 't', agentIds: [], broadcastMode: false } as never]
+    store.activeSessionId = 's1'
+    store.agents = []
+    store.messages = Array.from({ length: count }, (_, i) => ({
+      id: `m${i + 1}`,
+      sessionId: 's1',
+      agentId: null,
+      role: 'user',
+      content: `msg-${i + 1}`,
+      mentions: [],
+      createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i + 1)).toISOString(),
+    })) as never
+    return store
+  }
+
+  async function mountPanel() {
+    wrapper = mount(ChatPanel, {
+      props: { leftSidebarOpen: true },
+      global: { stubs: { Teleport: true } },
+    })
+    await nextTick()
+    const container = wrapper.find('.chat-messages-wrapper')
+    const el = container.element as HTMLElement
+    return { container, el }
+  }
+
+  /**
+   * jsdom 无布局：scrollHeight/clientHeight 恒 0。把滚动几何钉成**可写**属性，
+   * 组件回的 `el.scrollTop = …`（锚定补偿）才落得进读数——只读 defineProperty 会静默丢弃。
+   */
+  function pin(
+    el: HTMLElement,
+    values: { scrollTop?: number; scrollHeight?: number; clientHeight?: number }
+  ): void {
+    for (const [key, value] of Object.entries(values)) {
+      Object.defineProperty(el, key, { configurable: true, writable: true, value })
+    }
+  }
+
+  it('E｜初次挂载 / 切会话 / 追加新消息都不触发；只有向上滚才触发', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    const { container, el } = await mountPanel()
+    pin(el, { scrollTop: 0, scrollHeight: 1000, clientHeight: 400 })
+
+    // ① 初次挂载：scrollTop=0 且没有「变小」——一进长会话不许把全历史拉光
+    await container.trigger('scroll')
+    expect(loadSpy()).not.toHaveBeenCalled()
+
+    // ② 追加新消息后的贴底跟随（scrollTop 增大）
+    store.messages = [
+      ...store.messages,
+      {
+        id: 'm-new',
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: '新消息',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:09.000Z',
+      } as Message,
+    ]
+    await nextTick()
+    pin(el, { scrollTop: 900 })
+    await container.trigger('scroll')
+    expect(loadSpy()).not.toHaveBeenCalled()
+
+    // ③ 切会话：容器 scrollTop 被钳回 0——若锚点不复位，会被误读成「用户向上滚」
+    store.activeSessionId = 's2'
+    await nextTick()
+    pin(el, { scrollTop: 0 })
+    await container.trigger('scroll')
+    expect(loadSpy()).not.toHaveBeenCalled()
+
+    // ④ 真向上滚（近顶 + 本次小于上次）才拉一页
+    store.activeSessionId = 's1'
+    store.hasMoreOlder = true
+    await nextTick()
+    pin(el, { scrollTop: 800 })
+    await container.trigger('scroll') // 建立「上次在 800」——此时还不该拉
+    expect(loadSpy()).not.toHaveBeenCalled()
+    pin(el, { scrollTop: 200 })
+    await container.trigger('scroll')
+    await flushPromises()
+    expect(loadSpy()).toHaveBeenCalledTimes(1)
+    expect(loadSpy()).toHaveBeenCalledWith('s1', { before: 'm1', limit: 50 })
+  })
+
+  it('C｜滚动锚定：加载后 scrollTop 相对位移 = 新增内容高度（视口不跳）', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    const { container, el } = await mountPanel()
+    pin(el, { scrollTop: 500, scrollHeight: 1000, clientHeight: 400 })
+    await container.trigger('scroll') // 建立上次读数 500（≥300，不触发）
+    expect(loadSpy()).not.toHaveBeenCalled()
+
+    // 分页请求发出 = 内容前插发生的那一刻：高度从 1000 长到 1400（真实浏览器的 DOM 增长）
+    loadSpy().mockImplementationOnce(async () => {
+      pin(el, { scrollHeight: 1400 })
+      return [
+        {
+          id: 'm0',
+          sessionId: 's1',
+          agentId: null,
+          role: 'user',
+          content: '更早一条',
+          mentions: [],
+          createdAt: '2025-12-31T23:59:59.000Z',
+        } as Message,
+      ]
+    })
+    // 用户此刻在 100
+    pin(el, { scrollTop: 100 })
+    await container.trigger('scroll')
+    await flushPromises()
+
+    expect(loadSpy()).toHaveBeenCalledTimes(1)
+    // 100 + (1400 − 1000) = 500：内容整体下移 400，滚动位置同步补 400
+    expect(el.scrollTop).toBe(500)
+  })
+
+  it('状态条：加载中提示 / 已到开头 / 空会话（只有合成消息）不显示', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    await mountPanel()
+
+    expect(wrapper!.text()).not.toContain('正在加载更早消息')
+    expect(wrapper!.text()).not.toContain('已到会话开头')
+
+    store.loadingOlder = true
+    await nextTick()
+    expect(wrapper!.text()).toContain('正在加载更早消息…')
+
+    store.loadingOlder = false
+    store.hasMoreOlder = false
+    await nextTick()
+    expect(wrapper!.text()).toContain('已到会话开头')
+
+    // 真实空会话的形态：只有 welcome 合成消息 = 空场，不是「翻到了开头」
+    store.messages = [
+      {
+        id: 'welcome-s1',
+        sessionId: 's1',
+        agentId: null,
+        role: 'system',
+        content: '欢迎',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      } as Message,
+    ]
+    await nextTick()
+    expect(wrapper!.text()).not.toContain('已到会话开头')
+
+    // 广播开关提示（broadcast- 本地合成、不落库）同样不算「有真实消息」
+    store.messages = [
+      {
+        id: 'broadcast-1',
+        sessionId: 's1',
+        agentId: null,
+        role: 'system',
+        content: '📢 广播模式已开启',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:01.000Z',
+      } as Message,
+    ]
+    await nextTick()
+    expect(wrapper!.text()).not.toContain('已到会话开头')
+
+    // 一条真实消息 + 封口 → 显示（与上一条只差「落库消息」，证明判据不是恒真/恒假）
+    store.messages = [
+      ...store.messages,
+      {
+        id: 'm-real',
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: '真消息',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:02.000Z',
+      } as Message,
+    ]
+    await nextTick()
+    expect(wrapper!.text()).toContain('已到会话开头')
+  })
+
+  it('失败态：文案可点重试，点击后 olderError 复位并重新请求', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    const { container, el } = await mountPanel()
+    pin(el, { scrollTop: 800, scrollHeight: 1000, clientHeight: 400 })
+    await container.trigger('scroll') // 建立上次读数 800（此时不触发）
+
+    loadSpy().mockRejectedValueOnce(new Error('Failed to fetch'))
+    pin(el, { scrollTop: 200 })
+    await container.trigger('scroll')
+    await flushPromises()
+
+    const btn = wrapper!.find('.older-status-error')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toContain('加载更早消息失败，点此重试')
+    expect(store.olderError).toContain('HTTP 接口请求失败')
+
+    loadSpy().mockResolvedValueOnce([]) // 重试成功（空页 = 确认到底）
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(loadSpy()).toHaveBeenCalledTimes(2)
+    expect(store.olderError).toBeNull()
+    expect(store.hasMoreOlder).toBe(false)
+  })
+
+  it('重试不做 JS 锚定补偿；真机 −42px 是错误按钮消失的高度，不是原生 scroll anchoring 的证据', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    const { container, el } = await mountPanel()
+    pin(el, { scrollTop: 800, scrollHeight: 1000, clientHeight: 400 })
+    await container.trigger('scroll') // 建立上次读数 800（不触发）
+
+    loadSpy().mockRejectedValueOnce(new Error('Failed to fetch'))
+    pin(el, { scrollTop: 200 })
+    await container.trigger('scroll')
+    await flushPromises()
+    const retry = wrapper!.find('.older-status-error')
+    expect(retry.exists()).toBe(true)
+
+    // 重试成功：前插 50 条让内容高度从 1000 长到 1400；按钮路径**不**补 scrollTop。
+    // 真机上按钮消失本身会让读数 −42px，那是按钮高度，与滚动锚定无关，不能拿它证明有补偿。
+    loadSpy().mockImplementationOnce(async () => {
+      pin(el, { scrollHeight: 1400 })
+      return [
+        {
+          id: 'm0',
+          sessionId: 's1',
+          agentId: null,
+          role: 'user',
+          content: '更早一条',
+          mentions: [],
+          createdAt: '2025-12-31T23:59:59.000Z',
+        } as Message,
+      ]
+    })
+    const beforeTop = el.scrollTop
+    await retry.trigger('click')
+    await flushPromises()
+
+    expect(el.scrollTop).toBe(beforeTop)
+    expect(store.messages[0].id).toBe('m0')
+  })
+
+  it('顺序：翻页请求 pending 期间贴底判定已更新（新消息显示「N 条新消息」，不抢滚动条）', async () => {
+    const store = setup()
+    store.hasMoreOlder = true
+    const { container, el } = await mountPanel()
+    pin(el, { scrollTop: 600, scrollHeight: 1000, clientHeight: 400 })
+    await container.trigger('scroll') // 建立上次读数 600（贴底，不触发翻页）
+    expect(loadSpy()).not.toHaveBeenCalled()
+
+    let resolve!: (rows: Message[]) => void
+    loadSpy().mockReturnValueOnce(
+      new Promise<Message[]>((r) => {
+        resolve = r
+      })
+    )
+    pin(el, { scrollTop: 200 })
+    await container.trigger('scroll') // 真向上滚 → 发请求并挂起
+    expect(store.loadingOlder).toBe(true)
+
+    // 请求还没回来时追加新消息：贴底判定若拖到 await 之后，isAtBottom 仍是旧值 true → 抢滚动条
+    store.messages = [
+      ...store.messages,
+      {
+        id: 'm-new',
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: '待到达的新消息',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:30.000Z',
+      } as Message,
+    ]
+    await nextTick()
+    await flushPromises()
+
+    const indicator = wrapper!.find('.scroll-down-btn')
+    expect(indicator.classes()).not.toContain('scroll-down-btn--hidden')
+    expect(indicator.text()).toContain('1 条新消息')
+
+    resolve([])
+    await flushPromises()
+  })
+
+  it('F｜日期分隔不吸顶：无 position: sticky / top / z-index，且不吃点击', () => {
+    const block = source.match(/\.date-separator \{[\s\S]*?\n\}/)
+    expect(block).toBeTruthy()
+    // T6：多个日期头同容器 sticky 会在顶部叠成一摞、只露半行字——必须留在消息流里
+    expect(block![0]).not.toContain('position: sticky')
+    expect(block![0]).not.toMatch(/(^|[\s;{])top:/)
+    expect(block![0]).not.toContain('z-index')
+    // 不吃点击：滚到日期条下方的气泡操作按钮仍可点
+    expect(block![0]).toContain('pointer-events: none')
+    // 分组逻辑不动：仍是「与上一条不同天才出」
+    expect(source).toContain('if (prevDate !== currDate) indices.add(i)')
+  })
+
+  it('接线：滚动入口是 onMessagesScroll（懒加载与贴底判据同一处，漏接即静默失效）', () => {
+    expect(source).toContain('@scroll.passive="onMessagesScroll"')
+    expect(source).not.toContain('@scroll.passive="checkScrollPosition"')
+    expect(source).toContain('const OLDER_TRIGGER_DISTANCE = 300')
+    expect(source).toContain('store.loadOlderMessages()')
+  })
+
+  it('滚动条只去箭头、滑块保持常显（聊天区没有自动隐藏覆盖）', () => {
+    const buttonBlock = designTokens.match(/::-webkit-scrollbar-button\s*\{[^}]*\}/s)
+    expect(buttonBlock).toBeTruthy()
+    expect(buttonBlock![0]).toContain('display: none')
+
+    // .session-items 的「默认透明」不能误伤聊天区
+    expect(designTokens).not.toMatch(
+      /\.chat-messages-wrapper(?::hover)?::-webkit-scrollbar-thumb\s*\{[^}]*background-color:\s*transparent/
+    )
+    expect(designTokens).not.toMatch(
+      /\.chat-messages-wrapper\s*\{[^}]*scrollbar-color:\s*transparent/s
+    )
+  })
+
+  it('.chat-input 的标准滚动条属性只在 Firefox 分支生效', () => {
+    const start = source.indexOf('@supports not (selector(::-webkit-scrollbar))')
+    expect(start).toBeGreaterThan(-1)
+
+    // 花括号配对取块内容（不能正则到第一个 }：块里还有嵌套规则）
+    const open = source.indexOf('{', start)
+    let depth = 0
+    let end = open
+    for (; end < source.length; end++) {
+      if (source[end] === '{') depth++
+      else if (source[end] === '}') {
+        depth--
+        if (depth === 0) break
+      }
+    }
+    const block = source.slice(open + 1, end)
+
+    expect(block).toContain('.chat-input')
+    expect(block).toContain('scrollbar-width: thin')
+
+    // Chromium 一旦看到裸的 scrollbar-width 就旁路 ::-webkit-scrollbar-*（箭头回来）
+    expect(source.replace(block, '')).not.toMatch(/scrollbar-width\s*:/)
+  })
+})
+
+// ─── T5 收口：App 用 v-show 隐藏 ChatPanel 时的阅读位置恢复 ───────────────
+//
+// 回归缺口（T4 收口登记）：进回收站只是隐藏、不卸载，`display:none` 期间浏览器会丢掉
+// 滚动容器的 `scrollTop`。原实现只保存位置；隐藏期间当前会话若被别的 tab 删掉、store
+// 已切到新会话，切回时会把旧会话的位置恢复到新会话上。下面的用例把「同会话恢复」与
+// 「换会话改贴底」两态钉死。
+describe('ChatPanel 隐藏/恢复滚动位置（回收站 v-show）', () => {
+  let wrapper: VueWrapper | null = null
+
+  const scrollTo = () => Element.prototype.scrollTo as unknown as ReturnType<typeof vi.fn>
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = null
+  })
+
+  function setup(): ReturnType<typeof useChatStore> {
+    const store = useChatStore()
+    store.sessions = [
+      { id: 's1', title: 't1', agentIds: [], broadcastMode: false } as never,
+      { id: 's2', title: 't2', agentIds: [], broadcastMode: false } as never,
+    ]
+    store.activeSessionId = 's1'
+    store.agents = []
+    store.messages = [
+      {
+        id: 'm1',
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: '一条消息',
+        mentions: [],
+        createdAt: '2026-01-01T00:00:00.000Z',
+      } as Message,
+    ]
+    return store
+  }
+
+  /** 挂载并把滚动几何钉在「长会话、用户向上滚过」的位置 */
+  async function mountAt(scrollTop: number) {
+    wrapper = mount(ChatPanel, {
+      props: { hidden: false, leftSidebarOpen: true },
+      global: { stubs: { Teleport: true } },
+    })
+    await nextTick()
+    const container = wrapper.find('.chat-messages-wrapper')
+    const el = container.element as HTMLElement
+    Object.defineProperty(el, 'scrollHeight', { configurable: true, writable: true, value: 2000 })
+    Object.defineProperty(el, 'clientHeight', { configurable: true, writable: true, value: 400 })
+    el.scrollTop = scrollTop
+    await container.trigger('scroll') // 建立 isAtBottom / lastScrollTop 读数
+    return { el, container }
+  }
+
+  it('隐藏前向上滚过、期间会话不变：切回恢复原 scrollTop（不贴底）', async () => {
+    setup()
+    const { el } = await mountAt(200)
+
+    await wrapper!.setProps({ hidden: true })
+    await nextTick()
+    el.scrollTop = 0 // display:none 后浏览器丢掉位置
+    scrollTo().mockClear()
+
+    await wrapper!.setProps({ hidden: false })
+    await nextTick()
+    await flushPromises()
+
+    expect(el.scrollTop).toBe(200)
+    expect(scrollTo()).not.toHaveBeenCalled()
+  })
+
+  it('隐藏期间 activeSessionId 变了：不把旧会话位置恢复到新会话，改为贴底', async () => {
+    const store = setup()
+    const { el } = await mountAt(200)
+
+    await wrapper!.setProps({ hidden: true })
+    await nextTick()
+    store.activeSessionId = 's2' // 模拟别的 tab 删掉当前会话、store 已切走
+    el.scrollTop = 0
+    scrollTo().mockClear()
+
+    await wrapper!.setProps({ hidden: false })
+    await nextTick()
+    await flushPromises()
+
+    // 判据是 scrollToBottom 的调用（jsdom 的 scrollTo 桩不改 scrollTop）
+    expect(scrollTo()).toHaveBeenCalledWith({ top: 2000, behavior: 'auto' })
+  })
+
+  it('隐藏前本来就贴底：切回仍贴底（隐藏期间可能到了新消息）', async () => {
+    setup()
+    await mountAt(1600) // 2000 - 1600 - 400 = 0 → 贴底
+
+    await wrapper!.setProps({ hidden: true })
+    await nextTick()
+    scrollTo().mockClear()
+
+    await wrapper!.setProps({ hidden: false })
+    await nextTick()
+    await flushPromises()
+
+    expect(scrollTo()).toHaveBeenCalledWith({ top: 2000, behavior: 'auto' })
   })
 })

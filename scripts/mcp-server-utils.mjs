@@ -66,13 +66,14 @@ const QUERY_DB_TOOL = {
   description:
     '查猫咖数据库表（排障取证，替代 raw SQL；表/列白名单服务端强制）。' +
     'table 传白名单表；conditions 过滤（AND 连接；op ∈ =/>/</LIKE，LIKE 的 % 写进 value）；' +
-    'limit 1-100 默认 50；返回 snake_case 原样。',
+    'limit 1-100 默认 50；返回 snake_case 原样。' +
+    'messages 表返回本猫可见消息、限当前会话，传其他 session_id 即拒。',
   inputSchema: {
     type: 'object',
     properties: {
       table: {
         type: 'string',
-        enum: ['messages', 'execution_logs', 'sessions', 'agents', 'knowledge'],
+        enum: ['messages', 'execution_logs', 'sessions', 'agents', 'knowledge', 'server_boots'],
         description: '白名单表名',
       },
       conditions: {
@@ -192,9 +193,10 @@ const CREATE_PR_TOOL = {
 const QUERY_SESSION_MESSAGES_TOOL = {
   name: QUERY_SESSION_MESSAGES_TOOL_NAME,
   description:
-    '回读当前会话历史消息（agent 中途回看的语境通道）。' +
+    '回读当前会话历史消息（agent 中途回看的语境通道；仅返回本猫上下文可见的消息）。' +
     '返回 messages（含 role/agentName/createdAt/blocks——原生结构化块 kind ∈ text/thinking/tool 交错）。' +
     'limit 1-100 默认 20；before 传消息 id 翻更早；from/to 时间窗；kinds 留指定块；agentIdFilter 只看某 agent。' +
+    '出现 [历史摘要（压缩）] 块时，用它回查被折叠区间的原文；before 游标可翻到任意更早消息。' +
     '勿回读自己刚写的连续 thinking（防复读），勿整段照抄。',
   inputSchema: {
     type: 'object',
@@ -344,7 +346,14 @@ export function validateSearchParams(args) {
  *
  * 返回 { ok: true, table, conditions, limit } 或 { ok: false, reason }。
  */
-export const QUERY_DB_TABLES = ['messages', 'execution_logs', 'sessions', 'agents', 'knowledge']
+export const QUERY_DB_TABLES = [
+  'messages',
+  'execution_logs',
+  'sessions',
+  'agents',
+  'knowledge',
+  'server_boots',
+]
 const QUERY_DB_OPS = ['=', '>', '<', 'LIKE']
 
 export function validateQueryDbParams(args) {

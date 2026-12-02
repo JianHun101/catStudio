@@ -12,6 +12,8 @@ import { v4 as uuid } from 'uuid'
 import { estimateTokens } from '@cat-study/shared'
 import { chatComplete } from '../llm/complete.js'
 import { sessions as sessionsRepo, messages as messagesRepo } from '../db/repository/index.js'
+import type { MessageWithAgentName } from '../db/repository/types.js'
+import { parseCompressedSummaries, lastReadySummary } from '../execution/context.js'
 import { createLogger } from '../logger.js'
 import { envNumber } from '../env-number.js'
 import { readRawContextConfig } from '../config/context-config.js'
@@ -20,6 +22,8 @@ import type { HandoffBus } from '../execution/bus.js'
 const log = createLogger('handoff')
 
 const HANDOFF_SYSTEM_PROMPT = `你是一个会话交接助手。你需要对整个对话做一个完整的总结，确保新会话中的 AI 助手能够无缝接续。
+
+输入可能包含「此前对话摘要」段——它是更早对话的有损压缩，请把它与「此后新增的对话」合并成一份完整总结，不要只总结新增部分。
 
 总结应包含：
 1. **对话主题**：这段对话在讨论什么
@@ -30,19 +34,118 @@ const HANDOFF_SYSTEM_PROMPT = `你是一个会话交接助手。你需要对整�
 
 输出格式：使用以上 5 个小标题组织，用简洁中文。控制在 500-1000 字。`
 
+/** 摘要输入单页条数——串读分页大小（不是上限：不足一页才停止） */
+const SUMMARY_INPUT_PAGE_SIZE = 200
+
+/** 摘要生成结果：正文 + 本次生成**实际覆盖**的边界元数据（写回 compressed_summaries） */
+export interface GeneratedSummary {
+  summary: string
+  /** 生成时点读到的最后一条消息 id；会话无消息时为 null */
+  coveredToId: string | null
+  /** 上述消息的 created_at（ISO）；无消息时为 null */
+  coveredToAt: string | null
+  /**
+   * 该摘要链**实际覆盖**的消息条数，不是无条件累加：
+   * - 增量链（`continuingFrom` 非 null）= 旧条目累计 + 本次新增；
+   * - 全量重读（无旧边界 / 旧边界消息已被删）= 本次输入条数（不叠加旧条目，
+   *   否则会把已不可定位的旧覆盖重复计入）。
+   * 删消息后本值可能比上一份摘要小，属预期语义。
+   */
+  coveredCount: number
+}
+
+const EMPTY_SUMMARY: GeneratedSummary = {
+  summary: '',
+  coveredToId: null,
+  coveredToAt: null,
+  coveredCount: 0,
+}
+
+/** 摘要输入：消息列表 + **实际生效**的增量起点 */
+interface SummaryInput {
+  messages: MessageWithAgentName[]
+  /**
+   * 实际增量起点（上一份摘要的覆盖边界）：
+   * - 非 null = 本次是增量，输入只含该边界之后的消息；
+   * - null = 本次为**全量重读**（无旧条目 / 旧条目没有 id 边界 / 边界消息已被删），
+   *   调用方不得再写「覆盖至 #旧边界」。
+   */
+  continuingFrom: string | null
+}
+
 /**
- * 生成全量会话总结。
+ * 分页串读摘要输入消息（时间正序，**无条数上限**）。
+ *
+ * `afterId` 为上一份摘要的覆盖边界：只读其后的新增消息（增量）。
+ * 边界消息已不存在（如回退删除）→ 退回全量重读——宁可多花一次成本，
+ * 也绝不静默丢早期消息（旧条目只有 `coveredThrough` 数字时同样走全量）。
+ *
+ * `continuingFrom` 必须以**边界消息实际命中**为准：只有 afterId 非空且
+ * `getMessageInSession` 查到时才返回 afterId，否则返回 null。生成侧据此
+ * 决定是否拼旧摘要前缀、是否累加 `coveredCount`（见 `generateFullSummary`）。
+ */
+function readSummaryInputMessages(sessionId: string, afterId: string | null): SummaryInput {
+  let after: { createdAt: string; id: string } | null = null
+  let continuingFrom: string | null = null
+  if (afterId) {
+    const cursor = messagesRepo.getMessageInSession(afterId, sessionId)
+    if (cursor) {
+      after = { createdAt: cursor.created_at, id: cursor.id }
+      continuingFrom = cursor.id
+    }
+  }
+
+  const messages: MessageWithAgentName[] = []
+  for (;;) {
+    const page = messagesRepo.getMessagesWithAgentNamePage(
+      sessionId,
+      after,
+      SUMMARY_INPUT_PAGE_SIZE
+    )
+    messages.push(...page)
+    if (page.length < SUMMARY_INPUT_PAGE_SIZE) break
+    const last = page[page.length - 1]
+    after = { createdAt: last.created_at, id: last.id }
+  }
+  return { messages, continuingFrom }
+}
+
+/**
+ * 生成会话总结（交接用 / 摘要替代压缩用）。
+ *
+ * 增量策略：若存在上一份**就绪**摘要且带 `coveredToId`、且该边界消息仍存在，
+ * 输入 = 旧摘要正文 + 该边界之后的新增消息；否则全量重读（自愈——旧版条目没有
+ * id 边界、边界消息已被回退删除，或摘要输入曾经被 300 条上限截断）。
+ *
+ * 覆盖边界由**读消息那一刻**的最后一条确定，调用方不得另取——否则边界与输入不一致。
+ *
  * @param maxTokens - 输出 token 上限（默认 1500 = handoff 交接用；摘要替代传 2000）
  */
 export async function generateFullSummary(
   sessionId: string,
   maxTokens: number = 1500
-): Promise<string> {
-  // 取最新 N 条消息，不截断每条内容（deepseek-v4-flash 有 1M 上下文）
-  const allMessages = messagesRepo.getMessagesWithAgentName(sessionId)
-  allMessages.reverse() // 恢复时间正序
+): Promise<GeneratedSummary> {
+  const prior = lastReadySummary(
+    parseCompressedSummaries(sessionsRepo.getCompressedSummaries(sessionId))
+  )
+  const priorBoundary = prior?.coveredToId ?? null
+  const { messages: inputMessages, continuingFrom } = readSummaryInputMessages(
+    sessionId,
+    priorBoundary
+  )
 
-  const conversationText = allMessages
+  const last = inputMessages.length > 0 ? inputMessages[inputMessages.length - 1] : null
+  const coveredToId = last?.id ?? null
+  const coveredToAt = last?.created_at ?? null
+  const newCount = inputMessages.length
+  // 只有**边界消息仍存在**（continuingFrom 非 null）才算增量、才累加旧计数；
+  // 边界缺失/已删 ⇒ 本次输入是全量，计数必须从本次重算，不能沿用旧条目的
+  // coveredCount（否则会凭空多算旧条目覆盖的条数）。
+  const coveredCount = continuingFrom
+    ? (prior?.coveredCount ?? prior?.coveredThrough ?? 0) + newCount
+    : newCount
+
+  const conversationText = inputMessages
     .map((m) => {
       if (m.role === 'user') return `用户：${m.content}`
       const name = m.agent_name || '助手'
@@ -50,13 +153,20 @@ export async function generateFullSummary(
     })
     .join('\n')
 
+  // 增量输入：旧摘要正文作前缀（它代表更早对话），新增消息跟在后面。
+  // 判据用 `continuingFrom`（边界命中的事实），不用 `priorBoundary`（旧条目的
+  // 声称）——边界消息已删时后者仍非空，会把「其实没读到的更早对话」写成已覆盖。
+  const summaryInput = continuingFrom
+    ? `【此前对话摘要（有损压缩，覆盖至消息 #${continuingFrom}）】\n${prior?.content ?? ''}\n\n【此后新增的对话】\n${conversationText}`
+    : conversationText
+
   const apiKey = process.env.SUMMARY_API_KEY
   if (!apiKey) {
     log.warn('no summary api key, skipping handoff')
-    return ''
+    return EMPTY_SUMMARY
   }
 
-  const summary = await chatComplete(HANDOFF_SYSTEM_PROMPT, conversationText, {
+  const summary = await chatComplete(HANDOFF_SYSTEM_PROMPT, summaryInput, {
     apiKey,
     model: process.env.SUMMARY_MODEL || 'deepseek-v4-flash',
     baseUrl: process.env.SUMMARY_BASE_URL || 'https://api.deepseek.com',
@@ -65,7 +175,7 @@ export async function generateFullSummary(
     timeoutMs: 30_000,
   })
 
-  return summary
+  return { summary, coveredToId, coveredToAt, coveredCount }
 }
 
 export interface HandoffResult {
@@ -79,6 +189,17 @@ export type HandoffTarget = HandoffResult
 
 /** 沿 handoff_from 链追真实子会话的最大深度（防循环/无限链） */
 const HANDOFF_CHAIN_LIMIT = 5
+
+/**
+ * 空壳子会话的宽限期（秒）：窗内的 0 消息子会话按「刚交接建出、前端尚未切过去」对待。
+ *
+ * 固定常量——**不进 env、不进 settings 表**（env/settings 都有 seed-shadow 那类
+ * 「改了不生效」的坑，且这是实现细节而非用户旋钮）。
+ *
+ * 取值依据：交接后前端从收到 SESSION_HANDOFF 到实际发消息之间有一段用户阅读/切换时间，
+ * 生产实证里两次误杀间隔 10 分钟上下（14:13:29 与 14:22:12 各删掉一个刚建的新壳）。
+ */
+const HANDOFF_EMPTY_SHELL_GRACE_SECONDS = 600
 
 /** 解析 running_summary JSON 提取 text 字段；无/解析失败返回 null */
 function parseSummaryText(runningSummary: string | null): string | null {
@@ -143,9 +264,13 @@ export function nextHandoffTitle(title: string): string {
 /**
  * 执行会话交接。
  *
- * 1. 生成全量总结
- * 2. 创建新会话（标题按 nextHandoffTitle 编号递增，如（1）（2），继承原会话的 agents 和 broadcast 设置）
- * 3. 通知前端
+ * 顺序（任一「已交接」分支都返回 null，调用方对 null 一律无副作用）：
+ * 1. 读原会话
+ * 2. 按年龄清理**陈旧**空壳子会话 + 逐个广播 SESSION_DELETED
+ * 3. 窗内仍有空壳 ⇒ 复用早退（不生成摘要、不重建、不 emit）
+ * 4. 已有真实子会话（≥1 消息）⇒ 早退
+ * 5. 生成全量总结 → 6. 建新会话（标题按 nextHandoffTitle 编号递增，继承 agents 与 broadcast）
+ *    → 7. 通知前端
  *
  * @returns 交接结果，失败返回 null
  */
@@ -168,31 +293,64 @@ export async function performHandoff(
     const oldSession = sessionsRepo.getSessionById(sessionId)
     if (!oldSession) return null
 
-    // 2. 清理历史空壳子会话（前端切换失败留下的孤儿，0 条消息）——
-    //    不删它们会占住去重守卫，旧会话永不二次交接。删完再查真实交接。
-    const removed = sessionsRepo.deleteEmptyHandoffChildren(sessionId)
-    if (removed > 0) {
-      log.info('removed empty handoff children before re-handoff', { sessionId, removed })
+    // 2. 清理**陈旧**空壳子会话（前端切换失败留下的孤儿，0 条消息且早于宽限期）——
+    //    不删它们会占住去重守卫，旧会话永不二次交接。刚建出的新壳落在窗内、不清（step 2.5 复用）。
+    //    每个被删 id 逐个广播 SESSION_DELETED：纯 DB DELETE 无广播时，前端那条框会成幽灵框。
+    const removedIds = sessionsRepo.deleteEmptyHandoffChildren(
+      sessionId,
+      HANDOFF_EMPTY_SHELL_GRACE_SECONDS
+    )
+    if (removedIds.length > 0) {
+      log.info('removed empty handoff children before re-handoff', {
+        sessionId,
+        removed: removedIds.length,
+      })
+      for (const removedId of removedIds) {
+        try {
+          bus.emitSessionDeleted(removedId)
+        } catch (emitErr: any) {
+          // 广播失败只记录不抛出：清理本身已完成，不能让通知失败倒灌成交接失败
+          log.warn('emit session-deleted for removed shell failed', {
+            sessionId,
+            removedId,
+            error: emitErr.message,
+          })
+        }
+      }
     }
 
-    // 3. 检查是否已被真实交接（子会话有 ≥1 条消息才算）
+    // 2.5 新鲜空壳复用（本单核心）：窗内仍有 0 消息子会话 ⇒ 它是上一次交接刚建出的新会话，
+    //     前端可能还没切过去。此刻再交接一次只会（a）白花一次摘要 LLM 调用、（b）杀掉新壳
+    //     再重建、（c）前端多出一条同名框。故直接早退——返回 null 与 step 3「已交接」同语义，
+    //     调用方（reply.ts / ingest.ts）对二者都是 fire-and-forget，无差别。
+    const freshShell = sessionsRepo.getEmptyHandoffChild(sessionId)
+    if (freshShell) {
+      log.info('handoff dedup: reusing fresh empty child', {
+        sessionId,
+        existingChildId: freshShell.id,
+        graceSeconds: HANDOFF_EMPTY_SHELL_GRACE_SECONDS,
+      })
+      return null
+    }
+
+    // 4. 检查是否已被真实交接（子会话有 ≥1 条消息才算）
     const existingHandoff = sessionsRepo.getHandoffChild(sessionId)
     if (existingHandoff) {
       log.debug('session already handed off', { sessionId, handoffTo: existingHandoff.id })
       return null
     }
 
-    // 3. 生成全量总结
+    // 5. 生成全量总结（增量输入：旧摘要 + 边界之后的新增消息）
     log.info('generating full summary for handoff', { sessionId })
-    const summary = await generateFullSummary(sessionId)
+    const { summary } = await generateFullSummary(sessionId)
     if (!summary) {
-      // 无 API key（generateFullSummary 返回 ''）——失败必须对前端可见
+      // 无 API key / 空结果（generateFullSummary 返回空 summary）——失败必须对前端可见
       //（用户报「交接线到了没触发」的根因之一就是静默失败）
       emitHandoffFailed(sessionId, bus, '摘要 API Key 未配置（SUMMARY_API_KEY 与 DS_KEY 均为空）')
       return null
     }
 
-    // 4. 创建新会话
+    // 6. 创建新会话
     const newSessionId = uuid()
     const newTitle = nextHandoffTitle(oldSession.title)
     const oldAgentIds = JSON.parse(oldSession.agent_ids || '[]') as string[]
@@ -209,7 +367,11 @@ export async function performHandoff(
         tokenCount: estimateTokens(summary),
         roundCount: 0,
         createdAt: new Date().toISOString(),
-      })
+      }),
+      // 交接链归到同一组（ADR 0016 D6）：「合并一系列会话」= 归组，不是物理拼消息。
+      // 父会话未分组时子会话也落未分组；父会话已删的边界由 T2 的默认排除语义接管
+      // （已删父会话不再被交接引擎读到，不会产出子会话）。
+      oldSession.group_id
     )
 
     log.info('handoff session created', {
@@ -218,7 +380,7 @@ export async function performHandoff(
       summaryTokens: estimateTokens(summary),
     })
 
-    // 5. 通知前端（emit 失败时回滚新会话，避免孤儿会话）
+    // 7. 通知前端（emit 失败时回滚新会话，避免孤儿会话）
     try {
       bus.emitSessionHandoff({
         oldSessionId: sessionId,

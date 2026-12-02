@@ -10,7 +10,7 @@
  * | 出口 | 可引用的基线数字（B1 逐字节可复现） | 诊断读数（供立修法票） |
  * | 是否改检索 | 否 | 否（**只读**，一个检索参数都不改） |
  *
- * 本脚本**不产出新基线**，也不取代 baseline；它复跑一遍 baseline 的 40 条，
+ * 本脚本**不产出新基线**，也不取代 baseline；它复跑一遍 baseline 的全批条目，
  * 在**同一把尺**（同一个 `scoreEntry`、同一个金标集、同一份库快照）之上补三类读数。
  *
  * ## 三类读数（票面「产出」1/3/5）
@@ -87,7 +87,8 @@ import { loadEnvFile } from './freeze-rewrite.mjs'
 export const DIAG_REPORT_SCHEMA = 1
 
 /**
- * `MEMORY_TOP_K` 真跑扫描的取值。3 = 生产现值（对照组）；其余为候选。
+ * `MEMORY_TOP_K` 真跑扫描的取值。3 = **冻结对照档**（生产现值以报告 `params.topK` 为准，
+ * 受 settings `memory_top_k` > env > 默认的访问器支配，不再等同 3）；其余为候选。
  * 值域不宜再大：`MEMORY_CONTEXT_TOKEN_BUDGET`（默认 8000）会开始咬人，
  * 而「靠调大 topK 救回一条」若以撑爆预算是代价，那它就不是一条便宜药方。
  */
@@ -795,6 +796,17 @@ function anchorShort(anchor) {
 }
 
 /**
+ * §一 的「参数生效值 / 来源」行。
+ *
+ * `topKSource` 是 JSON 报告的新键：旧报告 / 旧 ctx 没有它 ⇒ 渲染 `n/a`，不把 absence
+ * 当成某个具体来源。抽成导出的纯函数是为了让「缺字段 → n/a」「有值 → 原样」两条分支
+ * 都能真断言（静态 grep `?? 'n/a'` 测不到分支行为）。
+ */
+export function renderParamSourceRow({ maxDistance, topK, topKSource }) {
+  return `| MEMORY_MAX_DISTANCE / TOP_K（生效值 / 来源） | ${maxDistance} / ${topK} / ${topKSource ?? 'n/a'} |`
+}
+
+/**
  * 渲染诊断报告（Markdown）。纯函数——同输入必同输出（`--date` 注入日期）。
  *
  * ⚠️ 每次读数都必须带上**它是怎么来的**（真跑 / 重建）：两类读数混在一张表里
@@ -856,7 +868,7 @@ export function renderDiagnosis(ctx) {
       .map(([k, v]) => `${k}=${v}`)
       .join(' / ')}） |`
   )
-  L.push(`| MEMORY_MAX_DISTANCE / MEMORY_TOP_K | ${params.maxDistance} / ${params.topK} |`)
+  L.push(renderParamSourceRow(params))
   // 端口**号**不进报告（每跑一个随机值，写进去就破「同输入同输出」）——与 baseline 同款：
   // 只报**供给形态**与「有没有真握手」，不报那个数。
   L.push(
@@ -1104,7 +1116,7 @@ export function renderDiagnosis(ctx) {
   L.push('### 6.1 `MEMORY_TOP_K`（**真跑链段**，端到端读数）')
   L.push('')
   L.push(
-    '| MEMORY_TOP_K | real recall | constructed recall | 恢复的未召回锚点 | **受影响条目平均注入节数** | 全 40 条新增注入节 | **预算截断条目** |'
+    `| MEMORY_TOP_K | real recall | constructed recall | 恢复的未召回锚点 | **受影响条目平均注入节数** | 全 ${goldenEntries} 条新增注入节 | **预算截断条目** |`
   )
   L.push('| --- | --- | --- | --- | --- | --- | --- |')
   for (const row of topkReal) {
@@ -1117,7 +1129,7 @@ export function renderDiagnosis(ctx) {
     '> **代价面**：`MEMORY_TOP_K` 是**全局**旋钮——它同时抬高每一次检索的注入节数，' +
       '而注入预算 `MEMORY_CONTEXT_TOKEN_BUDGET` 是硬上限。' +
       `「受影响条目平均注入节数」与 §6.3 的选择器变体**同分母**（都只数本次漏检那 ${anchors.length} 条所属的条目），可直接比性价比；` +
-      '「全 40 条新增注入节」是全局成本面；**「预算截断条目」逐档实测**——>0 即说明该档的收益开始被预算吃掉' +
+      `「全 ${goldenEntries} 条新增注入节」是全局成本面；**「预算截断条目」逐档实测**——>0 即说明该档的收益开始被预算吃掉` +
       '（生产档是 ' +
       budget.truncatedEntries +
       ' 条）。'
@@ -1144,7 +1156,7 @@ export function renderDiagnosis(ctx) {
       '「前 `MEMORY_TOP_K` 个**不同节**」），故「实际注入节数 < `MEMORY_TOP_K`」只可能来自' +
       `**融合池里不同节本身不足 ${params.topK}**` +
       '——不再是「同节多片占掉名额」。' +
-      `本批 40 条里，注入节数 < ${params.topK} 的有 **${spec.slotWaste.length}** 条` +
+      `本批 ${goldenEntries} 条里，注入节数 < ${params.topK} 的有 **${spec.slotWaste.length}** 条` +
       (spec.slotWaste.length > 0
         ? `（${spec.slotWaste.map((w) => `${w.entryId}:${w.sections}`).join(' / ')}）`
         : '')
@@ -1247,7 +1259,7 @@ export function renderDiagnosis(ctx) {
   L.push('## 十、口径与边界')
   L.push('')
   L.push(
-    '- **单点 vs 族级**：§4.1/§4.2 的逐通道复核只针对 **G03 一个锚点**；§4.4 把它放进**全批 148 条查询**的分布里，' +
+    `- **单点 vs 族级**：§4.1/§4.2 的逐通道复核只针对 **G03 一个锚点**；§4.4 把它放进**全批 ${channelHealth.queries} 条查询**的分布里，` +
       `那一节的读数是**范围读数**（关键词通道在全批查询上命中 0 行的条数），**不是**「该通道失效导致了这 ${anchors.length} 处漏检」` +
       '的因果结论——因果需要单变量对照，本报告没做。'
   )
@@ -1396,6 +1408,8 @@ export async function main(argv = process.argv.slice(2)) {
     process.stderr.write(`[eval:retrieval:recheck] 读不到黄金集 ${goldenFile}: ${msgOf(err)}\n`)
     return 2
   }
+  // 报告里的「全 N 条」逐处从这里派生——写死条数在黄金集扩集后会变成陈旧报价（v2：40 → 59）。
+  const goldenEntries = goldenData.entries.length
 
   const dbPath = path.resolve(
     args.db ?? path.join(root, 'packages/server', 'data', 'cat-study-dev.db')
@@ -1425,6 +1439,9 @@ export async function main(argv = process.argv.slice(2)) {
 
   const { runRetrievalChain, currentRetrievalParams, vectorToBlob } = await import(
     pathToFileURL(path.join(root, 'packages/server/src/memory/index.js')).href
+  )
+  const { getRetrievalConfig } = await import(
+    pathToFileURL(path.join(root, 'packages/server/src/config/retrieval.js')).href
   )
   const { startEmbeddingSidecar, stopEmbeddingSidecar, getEmbeddingStatus, embedText } =
     await import(pathToFileURL(path.join(root, 'packages/server/src/memory/embedding.js')).href)
@@ -1470,9 +1487,25 @@ export async function main(argv = process.argv.slice(2)) {
   try {
     const dbRows = db.prepare('SELECT count(*) AS c FROM chunks').get().c
     const dbDocs = db.prepare('SELECT count(DISTINCT doc_path) AS c FROM chunks').get().c
-    const params = currentRetrievalParams()
+    const params = {
+      ...currentRetrievalParams(),
+      topKSource: getRetrievalConfig().topKSource,
+    }
     const maxDistance = params.maxDistance
     const topK = params.topK
+
+    // ─── 静默假读数硬闸（先于一切扫描，也先于起 sidecar） ─────
+    // topK 的生效档现在是 settings > env > 默认：设置表存在 `memory_top_k` 行时，
+    // 下面旋钮实验台改 env 不会生效，整列读数会贴在同一值上（静默假读数）。
+    // 本脚本 readonly 打开库，删不掉那行，只能让人换副本库重跑。
+    if (params.topKSource === 'settings') {
+      return refuse(
+        'settings-overrides-env',
+        {},
+        '设置表存在 memory_top_k（来源=settings），MEMORY_TOP_K 扫描会被设置页覆盖；' +
+          '请在副本库删除该行（或改回环境变量驱动）后重跑'
+      )
+    }
 
     await startEmbeddingSidecar()
     const embedStatus = getEmbeddingStatus()
@@ -2044,6 +2077,7 @@ export async function main(argv = process.argv.slice(2)) {
 
     // ─── 旋钮实验台 ─────────────────────────────────────
     // 6.1 MEMORY_TOP_K：**真跑链段**（改 env 单变量，用完还原）
+    // settings 覆盖 env 的硬闸已在 `main()` 起 sidecar 前拒出（见上方「静默假读数硬闸」）。
     const topkReal = []
     const baselineSectionCount = new Map(
       perEntry.map((p) => [p.entry.id, p.result.sections.length])
@@ -2487,7 +2521,7 @@ export async function main(argv = process.argv.slice(2)) {
         const prodAvg = topkReal.find((r) => r.isProduction)?.avgSectionsAffected
         return (
           `**读数**：本条在 T3 时是**重建读数**，现已在生产落地（W2-c/T4，\`memory/index.ts\`）⇒ 本节改读**落地后**。` +
-          `落地后实注入节数 < ${topK} 的只剩 **${waste}** 条（40 条中；成因见 §6.3 首段，已不是「同节多片占名额」）。` +
+          `落地后实注入节数 < ${topK} 的只剩 **${waste}** 条（${goldenEntries} 条中；成因见 §6.3 首段，已不是「同节多片占名额」）。` +
           `重建侧同语义（K=${topK}）恢复 **${kK ? kK.recovered : 'n/a'}/${anchors.length}**、平均注入 **${kK ? kK.avgSections.toFixed(2) : 'n/a'}** 节，` +
           `与 §6.1「生产现值」档真跑（平均 ${typeof prodAvg === 'number' ? prodAvg.toFixed(2) : 'n/a'} 节）**逐值一致**。`
         )
@@ -2499,7 +2533,7 @@ export async function main(argv = process.argv.slice(2)) {
         '风险面「同一节的多片本可各占一个名额、把该节不同片段分别带进来」在整节返回（Decisions 14）下不成立——**该判断未被证伪**。',
       '',
       `**可证伪判据**（T4 已逐条验过）：① 真跑恢复数若 **少于** 重建读数 ⇒ 重建失真或改动跑偏（T4：两侧逐值一致）；` +
-        `② 全量 40 条逐条比对**不得有任何一组的 recall 下降**（T4 实测 200 组 0 下降）；` +
+        `② 全量 ${goldenEntries} 条逐条比对**不得有任何一组的 recall 下降**（T4 实测 200 组 0 下降）；` +
         `③ 若变体 A 在 ${topK} 档恢复 0 处，则本候选作废 —— ⚠️ **本次读数恰为 0 处**（§6.3 变体 A），` +
         `按此判据本候选在**本批**上就「救回未召回锚点」这个目的而言收益为 0（与 T4 §七 同向）。`,
       '',
@@ -2542,7 +2576,7 @@ export async function main(argv = process.argv.slice(2)) {
       '',
       '**代价**：三者皆模块私有 `const`（无 env 旋钮），落地要改 `db/repository/chunks.ts` 的混合检索核心参数。',
       '',
-      `**可证伪判据**：真跑（改常量后重跑 40 条）若恢复数 > 0，则本节"已排除"的结论被证伪——届时以真跑为准。`,
+      `**可证伪判据**：真跑（改常量后重跑 ${goldenEntries} 条）若恢复数 > 0，则本节"已排除"的结论被证伪——届时以真跑为准。`,
       '',
       `### 候选 5｜查询侧：修关键词通道的 AND 语义 / 改写器（**诊断已给出机制，修法待票**）`,
       '',

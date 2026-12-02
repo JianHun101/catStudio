@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { setActivePinia, createPinia } from 'pinia'
-import type { Message, AgentRuntimeState, SessionConfig, AgentConfig } from '@cat-study/shared'
+import type {
+  Message,
+  AgentRuntimeState,
+  SessionConfig,
+  AgentConfig,
+  TrashEntry,
+} from '@cat-study/shared'
 import { Events } from '@cat-study/shared'
 
 // ── Mock socket ──────────────────────────────────
@@ -23,8 +29,6 @@ const mockGetAgents = vi.fn()
 const mockGetSessions = vi.fn()
 const mockCreateSession = vi.fn()
 const mockDeleteSession = vi.fn()
-const mockArchiveSession = vi.fn()
-const mockUnarchiveSession = vi.fn()
 const mockDeleteAgent = vi.fn()
 const mockUpdateAgent = vi.fn()
 const mockMarkSessionRead = vi.fn().mockResolvedValue({ ok: true })
@@ -32,6 +36,22 @@ const mockGetContextConfig = vi.fn()
 const mockSaveContextConfig = vi.fn()
 const mockGetSessionExecutions = vi.fn().mockResolvedValue({ executions: [] })
 const mockRollbackSession = vi.fn()
+/** SESSION_HANDOFF handler 拉新会话详情用（双框幂等用例） */
+const mockGetSession = vi.fn()
+/** 懒加载更早历史分页口（GET /sessions/:id/messages?before=…） */
+const mockGetSessionMessages = vi.fn()
+// ── T3 分组（会话管理 v2）──
+const mockGetSessionGroups = vi.fn()
+const mockCreateSessionGroup = vi.fn()
+const mockUpdateSessionGroup = vi.fn()
+const mockDeleteSessionGroup = vi.fn()
+const mockMoveSessionToGroup = vi.fn()
+const mockGetTrash = vi.fn()
+const mockRestoreSession = vi.fn()
+const mockPurgeSession = vi.fn()
+const mockRestoreSessionGroup = vi.fn()
+const mockPurgeSessionGroup = vi.fn()
+const mockEmptyTrash = vi.fn()
 
 vi.mock('@/composables/useApi', () => ({
   api: {
@@ -39,8 +59,6 @@ vi.mock('@/composables/useApi', () => ({
     getSessions: mockGetSessions,
     createSession: mockCreateSession,
     deleteSession: mockDeleteSession,
-    archiveSession: mockArchiveSession,
-    unarchiveSession: mockUnarchiveSession,
     deleteAgent: mockDeleteAgent,
     updateAgent: mockUpdateAgent,
     markSessionRead: mockMarkSessionRead,
@@ -48,6 +66,19 @@ vi.mock('@/composables/useApi', () => ({
     saveContextConfig: mockSaveContextConfig,
     getSessionExecutions: mockGetSessionExecutions,
     rollbackSession: mockRollbackSession,
+    getSession: mockGetSession,
+    getSessionMessages: mockGetSessionMessages,
+    getSessionGroups: mockGetSessionGroups,
+    createSessionGroup: mockCreateSessionGroup,
+    updateSessionGroup: mockUpdateSessionGroup,
+    deleteSessionGroup: mockDeleteSessionGroup,
+    moveSessionToGroup: mockMoveSessionToGroup,
+    getTrash: mockGetTrash,
+    restoreSession: mockRestoreSession,
+    purgeSession: mockPurgeSession,
+    restoreSessionGroup: mockRestoreSessionGroup,
+    purgeSessionGroup: mockPurgeSessionGroup,
+    emptyTrash: mockEmptyTrash,
   },
 }))
 
@@ -84,6 +115,7 @@ const mockSession: SessionConfig = {
   broadcastMode: false,
   createdAt: '2024-01-01',
   updatedAt: '2024-01-01',
+  groupId: null,
 }
 
 const mockMessage: Message = {
@@ -104,6 +136,11 @@ describe('chatStore', () => {
   beforeEach(async () => {
     vi.clearAllMocks()
     localStorage.clear() // 会话记忆测试：每个用例从干净的 localStorage 开始
+    mockGetSessionGroups.mockResolvedValue({ groups: [] })
+    mockGetTrash.mockResolvedValue({ entries: [] })
+    // 恢复/撤销/清空/回退后会 fire-and-forget 重拉列表（T6 行内时间一致性）；给默认空列表，
+    // 免得未显式设置的用例把 sessions 写成 undefined。
+    mockGetSessions.mockResolvedValue([])
     setActivePinia(createPinia())
 
     // Import store dynamically
@@ -269,6 +306,31 @@ describe('chatStore', () => {
       expect(store.messages).toHaveLength(1)
       expect(store.messages[0].id).toBe('m1')
       expect(store.loadingMessages).toBe(false)
+    })
+
+    it('命中缓存时 hasMoreOlder 按缓存里的非合成消息数判初值（不再无条件 false）', () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2', title: 'S2' }]
+      const welcome = { ...mockMessage, id: 'welcome-s1', role: 'system' as const, sessionId: 's1' }
+      const real = (n: number): Message[] =>
+        Array.from({ length: n }, (_, i) => ({
+          ...mockMessage,
+          id: `c${i + 1}`,
+          sessionId: 's1',
+        })) as Message[]
+
+      // 200 条非合成 + 1 条合成 → 满页 ⇒ 切回时 hasMoreOlder 应为 true
+      store.activeSessionId = 's1'
+      store.messages = [welcome, ...real(200)]
+      store.joinSession('s2') // 缓存 s1
+      store.joinSession('s1') // 命中缓存
+      expect(store.messages).toHaveLength(201)
+      expect(store.hasMoreOlder).toBe(true)
+
+      // 10 条非合成 + 1 条合成 → 不足一页 ⇒ false
+      store.messages = [welcome, ...real(10)]
+      store.joinSession('s2')
+      store.joinSession('s1')
+      expect(store.hasMoreOlder).toBe(false)
     })
 
     it('SESSION_HISTORY 权威校正后更新缓存（补切走期间增量，防缓存陈旧）', () => {
@@ -725,6 +787,8 @@ describe('chatStore', () => {
       store.activeSessionId = 's1'
 
       mockDeleteSession.mockResolvedValue({ ok: true })
+      // 删除活跃会话 → 切到下一个会触发 fetchSessions（第六条路径），给服务端权威列表
+      mockGetSessions.mockResolvedValue([s2])
       await store.deleteSession('s1')
 
       expect(store.sessions).toEqual([s2])
@@ -741,108 +805,6 @@ describe('chatStore', () => {
 
       expect(store.sessions).toEqual([])
       expect(store.activeSessionId).toBeNull()
-    })
-  })
-
-  // ─── 票 7 · 归档（用户态「删除」= 归档）────────────────────────────
-  describe('setArchived / setShowArchived', () => {
-    const ARCHIVED_AT = '2026-09-18T01:00:00.000Z'
-
-    it('归档当前会话（默认不显示已归档）→ 移出列表并切到下一个', async () => {
-      const s2 = { ...mockSession, id: 's2', title: 'S2' }
-      store.sessions = [mockSession, s2]
-      store.activeSessionId = 's1'
-      mockArchiveSession.mockResolvedValue({ ...mockSession, archivedAt: ARCHIVED_AT })
-
-      await store.setArchived('s1', true)
-
-      expect(store.sessions.map((s) => s.id)).toEqual(['s2'])
-      expect(store.activeSessionId).toBe('s2')
-    })
-
-    it('归档非活跃会话 → 只从列表移出，不动当前会话', async () => {
-      const s2 = { ...mockSession, id: 's2', title: 'S2' }
-      store.sessions = [mockSession, s2]
-      store.activeSessionId = 's1'
-      mockArchiveSession.mockResolvedValue({ ...s2, archivedAt: ARCHIVED_AT })
-
-      await store.setArchived('s2', true)
-
-      expect(store.sessions.map((s) => s.id)).toEqual(['s1'])
-      expect(store.activeSessionId).toBe('s1')
-    })
-
-    it('「显示已归档」开着时归档 → 留在列表里并打上 archivedAt', async () => {
-      store.sessions = [{ ...mockSession }]
-      store.showArchived = true
-      mockArchiveSession.mockResolvedValue({ ...mockSession, archivedAt: ARCHIVED_AT })
-
-      await store.setArchived('s1', true)
-
-      expect(store.sessions).toHaveLength(1)
-      expect(store.sessions[0].archivedAt).toBe(ARCHIVED_AT)
-    })
-
-    it('取消归档 → 回到列表（不在列表时插回并按 updatedAt 重排）', async () => {
-      const older = { ...mockSession, id: 's-old', updatedAt: '2020-01-01T00:00:00.000Z' }
-      const newer = { ...mockSession, id: 's-new', updatedAt: '2026-01-01T00:00:00.000Z' }
-      store.sessions = [newer] // s-old 因归档不在列表
-      store.showArchived = false
-      mockUnarchiveSession.mockResolvedValue({ ...older, archivedAt: null })
-
-      await store.setArchived('s-old', false)
-
-      // 回列表且按 updatedAt DESC 排序（与服务端 ORDER BY 同口径）
-      expect(store.sessions.map((s) => s.id)).toEqual(['s-new', 's-old'])
-      expect(mockUnarchiveSession).toHaveBeenCalledWith('s-old')
-    })
-
-    it('归档**不删消息缓存**：取消归档后切回，消息立刻在（不亮 skeleton）', async () => {
-      const s2 = { ...mockSession, id: 's2', title: 'S2' }
-      store.sessions = [mockSession, s2]
-      store.activeSessionId = 's1'
-      store.messages = [mockMessage]
-      mockArchiveSession.mockResolvedValue({ ...mockSession, archivedAt: ARCHIVED_AT })
-
-      await store.setArchived('s1', true) // 活跃会话被归档 → 切到 s2，s1 的消息进缓存
-
-      // 对照物理删除：`deleteSession` 会 `sessionMessages.delete(id)`，切回只剩空 + skeleton。
-      // 归档是「还在，只是从列表隐藏」，缓存必须留着。
-      store.joinSession('s1')
-      expect(store.messages).toEqual([mockMessage])
-      expect(store.loadingMessages).toBe(false)
-    })
-
-    it('setShowArchived 用 includeArchived 重拉列表（本地过滤会与服务端口径分叉）', async () => {
-      mockGetAgents.mockResolvedValue([])
-      mockGetSessions.mockResolvedValue([])
-      store.dataReady = true
-
-      await store.setShowArchived(true)
-
-      expect(store.showArchived).toBe(true)
-      expect(mockGetSessions).toHaveBeenCalledWith(true)
-
-      // 同值再调是 no-op（不重复打服务端）
-      mockGetSessions.mockClear()
-      await store.setShowArchived(true)
-      expect(mockGetSessions).not.toHaveBeenCalled()
-    })
-
-    it('SESSION_ARCHIVED 广播 → 其他 tab 的列表同步移除（全局事件，非会话房间）', () => {
-      store.sessions = [{ ...mockSession }]
-      const handler = mockOn.mock.calls.find((c) => c[0] === Events.SESSION_ARCHIVED)?.[1] as
-        ((d: { sessionId: string; archivedAt: string | null }) => void) | undefined
-      expect(handler).toBeDefined()
-
-      handler!({ sessionId: 's1', archivedAt: ARCHIVED_AT })
-      expect(store.sessions).toEqual([])
-
-      // 取消归档广播：本地无完整配置 ⇒ 走重拉（服务端口径），不当场拼半吊子配置
-      mockGetAgents.mockResolvedValue([])
-      mockGetSessions.mockResolvedValue([])
-      handler!({ sessionId: 's1', archivedAt: null })
-      expect(mockGetSessions).toHaveBeenCalled()
     })
   })
 
@@ -926,6 +888,53 @@ describe('chatStore', () => {
     })
   })
 
+  describe('joinSession 列表行时间校准（第六条一致性路径）', () => {
+    it('首屏只拉一次列表；切走再切回后行时间与服务端一致', async () => {
+      const s1 = { ...mockSession, id: 's1', lastMessageAt: '2026-01-02T00:00:00.000Z' }
+      const s2 = {
+        ...mockSession,
+        id: 's2',
+        title: 'S2',
+        lastMessageAt: '2026-01-03T00:00:00.000Z',
+      }
+      mockGetAgents.mockResolvedValue([mockAgent])
+      mockGetSessions.mockResolvedValue([s1, s2])
+
+      // 首屏：一次列表 + 自动 join 第一个——自动 join 是「非切换」，不得再拉一次
+      await store.fetchData()
+      expect(mockGetSessions).toHaveBeenCalledTimes(1)
+      expect(store.activeSessionId).toBe('s1')
+
+      // 同会话重入也不重拉
+      store.joinSession('s1')
+      expect(mockGetSessions).toHaveBeenCalledTimes(1)
+
+      // 切到 B（switching 为真）→ 校准一次
+      store.joinSession('s2')
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockGetSessions).toHaveBeenCalledTimes(2)
+
+      // 再切到 A：离开 B
+      store.joinSession('s1')
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockGetSessions).toHaveBeenCalledTimes(3)
+
+      // 离开 B 期间服务端给 B 落了一条回复（房间广播，本 tab 不在 B 房间收不到 NEW_MESSAGE）
+      mockGetSessions.mockResolvedValue([s1, { ...s2, lastMessageAt: '2026-01-04T09:30:00.000Z' }])
+      expect(store.sessions.find((s) => s.id === 's2')!.lastMessageAt).toBe(
+        '2026-01-03T00:00:00.000Z'
+      )
+
+      // 切回 B：joinSession → fetchSessions，左栏行时间校准到服务端值
+      store.joinSession('s2')
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockGetSessions).toHaveBeenCalledTimes(4)
+      expect(store.sessions.find((s) => s.id === 's2')!.lastMessageAt).toBe(
+        '2026-01-04T09:30:00.000Z'
+      )
+    })
+  })
+
   describe('socket event handlers', () => {
     it('NEW_MESSAGE appends to messages', () => {
       // Find the NEW_MESSAGE handler from bindEvents
@@ -938,6 +947,77 @@ describe('chatStore', () => {
       store.activeSessionId = 's1'
       newMsgHandler!(mockMessage)
       expect(store.messages).toEqual([mockMessage])
+    })
+
+    it('NEW_MESSAGE 即时更新列表行 lastMessageAt（不往回拨）', () => {
+      const handler = mockOn.mock.calls.find((call) => call[0] === Events.NEW_MESSAGE)?.[1] as
+        ((msg: Message) => void) | undefined
+      expect(handler).toBeDefined()
+      store.activeSessionId = 's1'
+      store.sessions = [{ ...mockSession, lastMessageAt: '2026-01-01T00:00:00.000Z' }]
+
+      handler!({ ...mockMessage, id: 'm-new', createdAt: '2026-01-02T00:00:00.000Z' })
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-02T00:00:00.000Z')
+
+      // 乱序/重放帧：更早的 created_at 不能把行上时间拨回去
+      handler!({ ...mockMessage, id: 'm-old', createdAt: '2025-12-31T00:00:00.000Z' })
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-02T00:00:00.000Z')
+    })
+
+    it('NEW_MESSAGE 不推进系统通告的行内时间（只有对话消息算会话活动）', () => {
+      const handler = mockOn.mock.calls.find((call) => call[0] === Events.NEW_MESSAGE)?.[1] as
+        ((msg: Message) => void) | undefined
+      expect(handler).toBeDefined()
+      store.activeSessionId = 's1'
+      store.sessions = [{ ...mockSession, lastMessageAt: '2026-01-02T00:00:00.000Z' }]
+
+      // 重启告警 / 广播等系统通告：时间更晚，但不得顶掉上一条对话时间
+      handler!({
+        ...mockMessage,
+        id: 'm-system',
+        role: 'system',
+        createdAt: '2026-11-05T04:10:58.135Z',
+      })
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-02T00:00:00.000Z')
+
+      // user/agent 对话消息照旧推进（比较后再写）
+      handler!({
+        ...mockMessage,
+        id: 'm-user',
+        role: 'user',
+        createdAt: '2026-01-03T00:00:00.000Z',
+      })
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-03T00:00:00.000Z')
+      handler!({
+        ...mockMessage,
+        id: 'm-agent',
+        role: 'agent',
+        agentId: 'a1',
+        createdAt: '2026-01-04T00:00:00.000Z',
+      })
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-04T00:00:00.000Z')
+    })
+
+    it('SESSION_UPDATE 合并不抹行内时间（PATCH 不聚合；显式 null 才清）', () => {
+      const handler = mockOn.mock.calls.find((call) => call[0] === Events.SESSION_UPDATE)?.[1] as
+        ((session: SessionConfig) => void) | undefined
+      expect(handler).toBeDefined()
+      store.sessions = [
+        {
+          ...mockSession,
+          title: '旧名',
+          lastMessageAt: '2026-01-02T00:00:00.000Z',
+        },
+      ]
+
+      // PATCH 响应不带 lastMessageAt（字段缺失）→ 保留旧值，其余字段照常合并
+      handler!({ ...mockSession, title: '新名' })
+      expect(store.sessions[0]!.title).toBe('新名')
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-02T00:00:00.000Z')
+
+      // 显式 null 表示「真的没有消息了」→ 置空，不能当成「字段缺失」保留旧值
+      handler!({ ...mockSession, title: '新名', lastMessageAt: null })
+      expect(store.sessions[0]!.lastMessageAt).toBeNull()
     })
 
     it('SESSION_HISTORY replaces messages in one batch', () => {
@@ -1353,6 +1433,100 @@ describe('chatStore', () => {
       expect(store.sessions[0].id).toBe('s2')
     })
 
+    // ─── 双框：SESSION_HANDOFF 幂等（同一父会话只留最新一条）──────────
+    /** handler 内的 api.getSession 是异步链——等一拍让 .then 落表 */
+    const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+    const handoffHandler = () =>
+      mockOn.mock.calls.find((call) => call[0] === Events.SESSION_HANDOFF)?.[1] as
+        ((data: any) => void) | undefined
+
+    it('SESSION_HANDOFF 剔除同一父会话的陈旧交接条目（重拉后仍不复活）', async () => {
+      store.sessions = [
+        { ...mockSession, id: 'child-old', title: '测试会话（1）', handoffFrom: 'old-1' },
+        { ...mockSession, id: 'old-1', title: '测试会话' },
+      ]
+      store.activeSessionId = 'old-1'
+      mockGetSession.mockResolvedValue({
+        ...mockSession,
+        id: 'child-new',
+        title: '测试会话（1）',
+        handoffFrom: 'old-1',
+      })
+      // 服务端列表只过滤 deleted_at、不按 handoffFrom 过滤：旧子会话会被权威列表带回来。
+      // 故意把 child-old 放进返回，钉住「重拉落地后重放剔除」——少了重放，最终列表会被
+      // mock 里的 child-old 顶掉。
+      mockGetSessions.mockResolvedValue([
+        { ...mockSession, id: 'child-old', title: '测试会话（1）', handoffFrom: 'old-1' },
+        { ...mockSession, id: 'child-new', title: '测试会话（1）', handoffFrom: 'old-1' },
+        { ...mockSession, id: 'old-1', title: '测试会话' },
+      ])
+
+      handoffHandler()!({
+        oldSessionId: 'old-1',
+        newSessionId: 'child-new',
+        summary: '摘要',
+      })
+      await flush()
+      await flush()
+
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions.map((s) => s.id)).toEqual(['child-new', 'old-1'])
+    })
+
+    it('SESSION_HANDOFF 不在父会话时只做本地剔除、不触发列表重拉', async () => {
+      store.sessions = [
+        { ...mockSession, id: 'child-old', title: '测试会话（1）', handoffFrom: 'old-1' },
+        { ...mockSession, id: 'old-1', title: '测试会话' },
+      ]
+      store.activeSessionId = 'other'
+      mockGetSession.mockResolvedValue({
+        ...mockSession,
+        id: 'child-new',
+        title: '测试会话（1）',
+        handoffFrom: 'old-1',
+      })
+
+      handoffHandler()!({
+        oldSessionId: 'old-1',
+        newSessionId: 'child-new',
+        summary: '摘要',
+      })
+      await flush()
+
+      // 不在旧父会话里不 join，也就没有第六条路径的重拉；本地剔除仍需生效
+      expect(mockGetSessions).not.toHaveBeenCalled()
+      expect(store.sessions.map((s) => s.id)).toEqual(['child-new', 'old-1'])
+    })
+
+    it('真空性反对照：父会话不匹配的条目不被误剔（探针能区分新旧，非恒真门）', async () => {
+      store.sessions = [
+        { ...mockSession, id: 'other-child', title: '别的会话（1）', handoffFrom: 'other-parent' },
+        { ...mockSession, id: 'old-1', title: '测试会话' },
+      ]
+      store.activeSessionId = 'old-1'
+      mockGetSession.mockResolvedValue({
+        ...mockSession,
+        id: 'child-new',
+        title: '测试会话（1）',
+        handoffFrom: 'old-1',
+      })
+      // 同上：切到新会话触发 fetchSessions，给含新会话的服务端列表（顺序与断言一致）
+      mockGetSessions.mockResolvedValue([
+        { ...mockSession, id: 'child-new', title: '测试会话（1）', handoffFrom: 'old-1' },
+        { ...mockSession, id: 'other-child', title: '别的会话（1）', handoffFrom: 'other-parent' },
+        { ...mockSession, id: 'old-1', title: '测试会话' },
+      ])
+
+      handoffHandler()!({
+        oldSessionId: 'old-1',
+        newSessionId: 'child-new',
+        summary: '摘要',
+      })
+      await flush()
+
+      expect(store.sessions.map((s) => s.id)).toEqual(['child-new', 'other-child', 'old-1'])
+    })
+
     // ─── T1 同会话回退 ─────────────────────────────
     it('SESSION_ROLLED_BACK 按权威 removedIds 移除消息 + 状态行 + 落分隔线标记', () => {
       store.activeSessionId = 's1'
@@ -1387,6 +1561,44 @@ describe('chatStore', () => {
 
       expect(store.messages.map((m) => m.id)).toEqual(['m1'])
       expect(store.rollbackMarks.get('s1')).toBeUndefined()
+    })
+
+    it('SESSION_ROLLED_BACK 重拉列表校准行内时间（不用本地 welcome 末条重算）', async () => {
+      const handler = mockOn.mock.calls.find(
+        (call) => call[0] === Events.SESSION_ROLLED_BACK
+      )?.[1] as ((data: any) => void) | undefined
+      store.sessions = [{ ...mockSession, lastMessageAt: '2026-01-05T00:00:00.000Z' }]
+      mockGetSessions.mockResolvedValue([
+        { ...mockSession, lastMessageAt: '2026-01-01T00:00:00.000Z' },
+      ])
+
+      // 非当前会话也要重拉：多 tab 下别的会话被回退，行内时间同样得落
+      store.activeSessionId = 's2'
+      handler!({ sessionId: 's1', messageId: 'm1', removedIds: ['m2'], removedCount: 1 })
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-01T00:00:00.000Z')
+    })
+
+    it('SESSION_MESSAGES_CLEARED 把该会话行 lastMessageAt 置 null（不只清当前消息）', () => {
+      const handler = mockOn.mock.calls.find(
+        (call) => call[0] === Events.SESSION_MESSAGES_CLEARED
+      )?.[1] as ((data: { sessionId: string }) => void) | undefined
+      expect(handler).toBeDefined()
+      store.sessions = [
+        { ...mockSession, id: 's1', lastMessageAt: '2026-01-05T00:00:00.000Z' },
+        { ...mockSession, id: 's2', lastMessageAt: '2026-01-04T00:00:00.000Z' },
+      ]
+      store.activeSessionId = 's2'
+
+      // 非当前会话被清空（多 tab）：也要落，且不新建/误删行
+      handler!({ sessionId: 's1' })
+      expect(store.sessions).toHaveLength(2)
+      expect(store.sessions.find((s) => s.id === 's1')!.lastMessageAt).toBeNull()
+      expect(store.sessions.find((s) => s.id === 's2')!.lastMessageAt).toBe(
+        '2026-01-04T00:00:00.000Z'
+      )
     })
 
     it('RESTART_STATUS pending → 按钮保持 pending（join 广播的当前状态不被当 none 打掉）', () => {
@@ -1581,6 +1793,1055 @@ describe('chatStore', () => {
 
       expect(store.activeSessionId).toBeNull()
       expect(localStorage.getItem('catstudy.activeSessionId')).toBeNull()
+    })
+  })
+
+  // ─── 懒加载更早历史（票 C-1）──────────────────────────
+  describe('懒加载更早历史（C-1）', () => {
+    const welcome = (): Message => ({ ...mockMessage, id: 'welcome-s1', role: 'system' })
+
+    /** 造 n 条消息，id 从 `offset+1` 起、createdAt 毫秒位即序号（严格 ASC） */
+    function msgs(n: number, offset = 0): Message[] {
+      return Array.from({ length: n }, (_, i) => ({
+        id: `m${i + 1 + offset}`,
+        sessionId: 's1',
+        agentId: null,
+        role: 'user',
+        content: `msg-${i + 1 + offset}`,
+        mentions: [],
+        createdAt: new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i + 1 + offset)).toISOString(),
+      })) as Message[]
+    }
+
+    const ids = (list: Message[]): string[] => list.map((m) => m.id)
+
+    function sessionHistoryHandler(): (data: { messages: Message[]; welcome: Message }) => void {
+      const handler = mockOn.mock.calls.find((call) => call[0] === Events.SESSION_HISTORY)?.[1] as
+        ((data: { messages: Message[]; welcome: Message }) => void) | undefined
+      expect(handler).toBeDefined()
+      return handler!
+    }
+
+    it('hasMoreOlder 初值 = 首屏是否拿满一页（200 条留口，不足即封口）', () => {
+      store.activeSessionId = 's1'
+      sessionHistoryHandler()({ messages: msgs(199), welcome: welcome() })
+      expect(store.hasMoreOlder).toBe(false)
+
+      sessionHistoryHandler()({ messages: msgs(200), welcome: welcome() })
+      expect(store.hasMoreOlder).toBe(true)
+
+      // 合成头部不计入服务端页大小：199 条真实 + welcome 仍不足一页
+      sessionHistoryHandler()({ messages: msgs(199), welcome: welcome() })
+      expect(store.hasMoreOlder).toBe(false)
+    })
+
+    it('B｜连翻到开头：前插保持全局 ASC、无重复 id、空页封口', async () => {
+      store.activeSessionId = 's1'
+      // 会话 120 条；首屏只载最新 20 条（长会话的首屏窗口），更早 100 条分两页 50+50，再一页空
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      mockGetSessionMessages
+        .mockResolvedValueOnce(msgs(50, 50).reverse()) // m51..m100（wire 是 DESC）
+        .mockResolvedValueOnce(msgs(50, 0).reverse()) // m1..m50
+        .mockResolvedValueOnce([]) // 空页 ⇒ 封口
+
+      await store.loadOlderMessages()
+      await store.loadOlderMessages()
+      expect(store.hasMoreOlder).toBe(true) // 两页都拿满，仍可能有更早
+      await store.loadOlderMessages()
+
+      expect(ids(store.messages)).toEqual(ids(msgs(120)))
+      expect(new Set(ids(store.messages)).size).toBe(120)
+      expect(store.hasMoreOlder).toBe(false)
+      // 契约允许一次多余的空请求：第三页用于确认到底
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(3)
+      // 游标是**当前最旧一条**，且排他
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(1, 's1', { before: 'm101', limit: 50 })
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(2, 's1', { before: 'm51', limit: 50 })
+    })
+
+    it('合成头部（欢迎语/交接摘要）不作 before 游标，且保持在数组最前', async () => {
+      store.activeSessionId = 's1'
+      store.messages = [welcome(), ...msgs(5, 10)] // welcome + m11..m15
+      store.hasMoreOlder = true
+      mockGetSessionMessages.mockResolvedValueOnce(msgs(2, 0).reverse()) // m1,m2
+
+      await store.loadOlderMessages()
+
+      expect(mockGetSessionMessages).toHaveBeenCalledWith('s1', { before: 'm11', limit: 50 })
+      expect(ids(store.messages)).toEqual([
+        'welcome-s1',
+        'm1',
+        'm2',
+        'm11',
+        'm12',
+        'm13',
+        'm14',
+        'm15',
+      ])
+    })
+
+    it('不足一页即封口；已封口不再发请求', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5, 10)
+      store.hasMoreOlder = true
+      mockGetSessionMessages.mockResolvedValueOnce(msgs(3, 7).reverse()) // m8..m10（不足 50）
+
+      await store.loadOlderMessages()
+      expect(store.hasMoreOlder).toBe(false)
+      expect(ids(store.messages).slice(0, 3)).toEqual(['m8', 'm9', 'm10'])
+
+      await store.loadOlderMessages() // 已封口 ⇒ no-op
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+    })
+
+    it('并发调两次只发一次请求，两个调用复用同一个在途 Promise（C-3 契约 6）', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5, 10)
+      store.hasMoreOlder = true
+      let resolve!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((r) => {
+          resolve = r
+        })
+      )
+
+      const p1 = store.loadOlderMessages()
+      const p2 = store.loadOlderMessages()
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+      expect(store.loadingOlder).toBe(true)
+
+      resolve(msgs(3, 7).reverse()) // m8..m10
+      expect(await p1).toBe(true)
+      expect(await p2).toBe(true)
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('等待期间切了会话 → 丢弃这一页，不串进新会话', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      let resolve!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((r) => {
+          resolve = r
+        })
+      )
+
+      const pending = store.loadOlderMessages()
+      store.activeSessionId = 's2' // 用户切走
+      resolve(msgs(50, 50).reverse())
+      await pending
+
+      expect(ids(store.messages)).toEqual(ids(msgs(20, 100)))
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('失败 → olderError 存可读文案，loadingOlder 复位，消息数组不动', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5, 10)
+      store.hasMoreOlder = true
+      mockGetSessionMessages.mockRejectedValueOnce(new Error('Failed to fetch'))
+
+      await store.loadOlderMessages()
+
+      expect(store.olderError).toContain('HTTP 接口请求失败')
+      expect(store.loadingOlder).toBe(false)
+      expect(store.messages).toHaveLength(5)
+    })
+
+    it('OQ-3｜切会话后旧请求失败：B 首滚发新请求，A 的失败不写 B 的错误态、不清 B 的 loading', async () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100) // m101..m120
+      store.hasMoreOlder = true
+      let rejectA!: (err: Error) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((_, reject) => {
+          rejectA = reject
+        })
+      )
+
+      const pendingA = store.loadOlderMessages()
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(1, 's1', { before: 'm101', limit: 50 })
+
+      // 用户切到 B：B 的首屏消息已在、还有更早
+      store.joinSession('s2')
+      store.messages = msgs(20, 200) // m201..m220
+      store.hasMoreOlder = true
+      let resolveB!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveB = resolve
+        })
+      )
+
+      const pendingB = store.loadOlderMessages()
+      // B 的首滚必须发出**以 B 为会话**的新请求，而不是复用 A 的在途 Promise
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(2)
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(2, 's2', { before: 'm201', limit: 50 })
+      expect(store.loadingOlder).toBe(true)
+
+      rejectA(new Error('Failed to fetch'))
+      await pendingA
+
+      // 旧会话的收尾只属于旧会话：不把失败写进 B，也不把 B 的加载态打掉
+      expect(store.olderError).toBeNull()
+      expect(store.loadingOlder).toBe(true)
+
+      resolveB(msgs(3, 217).reverse()) // m218..m220
+      expect(await pendingB).toBe(true)
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('OQ-3｜切会话后旧请求成功返回：同样不清 B 的 loadingOlder', async () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      let resolveA!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveA = resolve
+        })
+      )
+      const pendingA = store.loadOlderMessages()
+
+      store.joinSession('s2')
+      store.messages = msgs(20, 200)
+      store.hasMoreOlder = true
+      let resolveB!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveB = resolve
+        })
+      )
+      const pendingB = store.loadOlderMessages()
+
+      resolveA([]) // 旧会话确认到底——不得把 B 的 loadingOlder 一起收掉
+      await pendingA
+      expect(store.loadingOlder).toBe(true)
+
+      resolveB([])
+      await pendingB
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('OQ-3｜切回原会话不复用已被丢弃的旧请求（joinSession 必须清句柄）', async () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.messages = msgs(200) // m1..m200，切回来时缓存仍判「还有更早」
+      store.hasMoreOlder = true
+      let resolveA!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveA = resolve
+        })
+      )
+      const pendingA = store.loadOlderMessages() // 发起后一直挂起
+
+      store.joinSession('s2')
+      store.joinSession('s1') // 切回：缓存命中，hasMoreOlder=true
+
+      mockGetSessionMessages.mockReturnValueOnce([])
+      await store.loadOlderMessages()
+
+      // 旧 Promise 会按切会话判据丢弃；不清句柄就会把它当成 s1 的在途请求复用 → 这里只发过 1 次
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(2)
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(2, 's1', { before: 'm1', limit: 50 })
+
+      resolveA([])
+      await pendingA
+    })
+
+    it('C-5｜A→B→A 后旧请求成功返回：旧页不进 A 的数组，也不清 A 的 loadingOlder', async () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.messages = msgs(200) // m1..m200（缓存命中时仍判「还有更早」）
+      store.hasMoreOlder = true
+      let resolveOld!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveOld = resolve
+        })
+      )
+      const pendingOld = store.loadOlderMessages() // 代际 0、会话 s1
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(1, 's1', { before: 'm1', limit: 50 })
+
+      store.joinSession('s2') // 代际 1
+      store.messages = msgs(20, 200)
+      store.hasMoreOlder = true
+      store.joinSession('s1') // 代际 2，缓存命中 → m1..m200
+      expect(ids(store.messages)).toEqual(ids(msgs(200)))
+
+      // A 重新开始一页（代际 2）——旧请求收尾时不许把它打掉
+      let resolveNew!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveNew = resolve
+        })
+      )
+      const pendingNew = store.loadOlderMessages()
+      expect(store.loadingOlder).toBe(true)
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(2)
+
+      // 旧请求现在返回：sessionId 已重新对上 s1，只有代际判据能挡住
+      resolveOld(msgs(50, 900).reverse())
+      expect(await pendingOld).toBe(false)
+      expect(ids(store.messages)).toEqual(ids(msgs(200)))
+      expect(store.loadingOlder).toBe(true)
+
+      resolveNew([])
+      expect(await pendingNew).toBe(true)
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('C-5｜A→B→A 后旧请求失败：不写 A 的 olderError，也不清 A 的 loadingOlder', async () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.messages = msgs(200)
+      store.hasMoreOlder = true
+      let rejectOld!: (err: Error) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((_, reject) => {
+          rejectOld = reject
+        })
+      )
+      const pendingOld = store.loadOlderMessages()
+
+      store.joinSession('s2')
+      store.messages = msgs(20, 200)
+      store.hasMoreOlder = true
+      store.joinSession('s1')
+
+      let resolveNew!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveNew = resolve
+        })
+      )
+      const pendingNew = store.loadOlderMessages()
+      expect(store.loadingOlder).toBe(true)
+
+      rejectOld(new Error('Failed to fetch'))
+      expect(await pendingOld).toBe(false)
+      // 旧世界的失败不得落到当前会话，也不得替当前请求收掉 loading
+      expect(store.olderError).toBeNull()
+      expect(store.loadingOlder).toBe(true)
+
+      resolveNew([])
+      await pendingNew
+      expect(store.olderError).toBeNull()
+      expect(store.loadingOlder).toBe(false)
+    })
+
+    it('C-5｜SESSION_HISTORY 整体替换历史后上滚：不复用旧 Promise，必须发新请求', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(200)
+      store.hasMoreOlder = true
+      let resolveOld!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveOld = resolve
+        })
+      )
+      const pendingOld = store.loadOlderMessages() // 代际 0
+
+      // 重连：服务端重发 SESSION_HISTORY，历史整体替换（代际 +1、句柄清空）
+      sessionHistoryHandler()({ messages: msgs(200), welcome: welcome() })
+
+      mockGetSessionMessages.mockReturnValueOnce([])
+      const pending = store.loadOlderMessages()
+      // 先同步判调用次数：若沿用旧句柄，这里拿到的就是那笔永不落定的旧 Promise
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(2)
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(2, 's1', { before: 'm1', limit: 50 })
+      expect(await pending).toBe(true)
+
+      resolveOld([])
+      expect(await pendingOld).toBe(false)
+    })
+
+    it('C-7｜同会话重入（joinSession 同一 id）换代：旧请求不插页、不清新请求的 loadingOlder', async () => {
+      // 首屏经 SESSION_HISTORY 落缓存，同 id 重入时能命中缓存恢复消息数组
+      store.activeSessionId = 's1'
+      sessionHistoryHandler()({ messages: msgs(20, 100), welcome: welcome() })
+      const initialIds = ids(store.messages) // [welcome-s1, m101..m120]
+      store.hasMoreOlder = true // 模拟长会话留口（首屏只有 20 条，不足一页）
+      let resolveOld!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveOld = resolve
+        })
+      )
+      const pendingOld = store.loadOlderMessages() // 代际 E、会话 s1
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(1, 's1', { before: 'm101', limit: 50 })
+      expect(store.loadingOlder).toBe(true)
+
+      // 用户在会话列表里点了当前会话：同 id、switching=false，仍必须换代（否则旧请求的 finally
+      // 会看到 epoch 未变，把下面这笔新请求的 loadingOlder 清掉、并把旧页插进数组）
+      store.joinSession('s1')
+      expect(ids(store.messages)).toEqual(initialIds) // 命中缓存，同会话重入不清空
+      store.hasMoreOlder = true // 缓存里的 20 条非合成消息不满一页，这里按长会话继续留口
+
+      let resolveNew!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((resolve) => {
+          resolveNew = resolve
+        })
+      )
+      const pendingNew = store.loadOlderMessages()
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(2)
+      expect(mockGetSessionMessages).toHaveBeenNthCalledWith(2, 's1', { before: 'm101', limit: 50 })
+      expect(store.loadingOlder).toBe(true)
+
+      // 旧代的页现在返回：sessionId 与当前会话相同，只有代际判据能挡住
+      resolveOld(msgs(50, 50).reverse()) // m51..m100
+      expect(await pendingOld).toBe(false)
+      expect(ids(store.messages)).toEqual(initialIds) // 旧页未插入
+      expect(store.loadingOlder).toBe(true) // 新请求的加载态不被旧请求收掉
+      expect(store.olderError).toBeNull()
+
+      // 新代请求正常落地
+      resolveNew(msgs(50, 50).reverse()) // m51..m100
+      expect(await pendingNew).toBe(true)
+      expect(store.loadingOlder).toBe(false)
+      expect(ids(store.messages).slice(0, 3)).toEqual(['welcome-s1', 'm51', 'm52'])
+      expect(store.messages).toHaveLength(initialIds.length + 50)
+    })
+
+    it('C-4｜await 期间消息数组被替换：前插点重算到合成头之后，原消息不丢', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5, 10) // m11..m15
+      store.hasMoreOlder = true
+      let resolve!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((r) => {
+          resolve = r
+        })
+      )
+      const pending = store.loadOlderMessages()
+
+      // 等待期间会话内交接重排头部（合成消息不落库）——请求发起时 realStart 还是 0
+      store.messages = [{ ...mockMessage, id: 'handoff-s1', role: 'system' }, ...msgs(5, 10)]
+      resolve(msgs(2, 0).reverse()) // m1,m2
+      await pending
+
+      expect(ids(store.messages)).toEqual([
+        'handoff-s1',
+        'm1',
+        'm2',
+        'm11',
+        'm12',
+        'm13',
+        'm14',
+        'm15',
+      ])
+    })
+
+    it('C-4｜await 期间只剩合成消息：插入点落空时追加，不丢合成头', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5, 10)
+      store.hasMoreOlder = true
+      let resolve!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((r) => {
+          resolve = r
+        })
+      )
+      const pending = store.loadOlderMessages()
+
+      store.messages = [{ ...mockMessage, id: 'welcome-s1', role: 'system' }]
+      resolve(msgs(2, 0).reverse())
+      await pending
+
+      expect(ids(store.messages)).toEqual(['welcome-s1', 'm1', 'm2'])
+    })
+
+    it('D｜未加载目标：向前翻页到命中 → 发焦点信号并返回 true', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      mockGetSessionMessages
+        .mockResolvedValueOnce(msgs(50, 50).reverse()) // m51..m100
+        .mockResolvedValueOnce(msgs(50, 0).reverse()) // m1..m50
+
+      const found = await store.revealMessage('m30') // 第 2 页才出现
+
+      expect(found).toBe(true)
+      expect(store.messages.some((m) => m.id === 'm30')).toBe(true)
+      expect(store.focusMessageId).toBe('m30')
+      expect(store.focusNonce).toBe(1)
+    })
+
+    it('reveal 在途：复用滚动已触发的同一次翻页，命中即返回 true（不空转到轮次上限）', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100) // m101..m120
+      store.hasMoreOlder = true
+      let resolve!: (rows: Message[]) => void
+      mockGetSessionMessages.mockReturnValueOnce(
+        new Promise<Message[]>((r) => {
+          resolve = r
+        })
+      )
+
+      const inFlight = store.loadOlderMessages() // 用户上滚触发的那一页
+      const reveal = store.revealMessage('m90') // 目标正好落在这一页
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+
+      resolve(msgs(50, 50).reverse()) // m51..m100
+      expect(await reveal).toBe(true)
+      expect(await inFlight).toBe(true)
+      expect(store.focusMessageId).toBe('m90')
+      // 在途请求被复用，没有为 reveal 再发一次同游标请求
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+    })
+
+    it('reveal 遇失败页：不空转到上限，当轮即返回 false', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      mockGetSessionMessages.mockRejectedValueOnce(new Error('Failed to fetch'))
+
+      expect(await store.revealMessage('m90')).toBe(false)
+      expect(mockGetSessionMessages).toHaveBeenCalledTimes(1)
+      // 失败态留给 UI 重试入口，不用无进展的重试掩盖
+      expect(store.olderError).toContain('HTTP 接口请求失败')
+    })
+
+    it('D｜已加载目标：直接发焦点信号，不再翻页', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(5)
+
+      expect(await store.revealMessage('m3')).toBe(true)
+      expect(store.focusMessageId).toBe('m3')
+      expect(mockGetSessionMessages).not.toHaveBeenCalled()
+    })
+
+    it('D｜目标不存在：不死循环，轮次 ≤ 50 且返回 false', async () => {
+      store.activeSessionId = 's1'
+      store.messages = msgs(20, 100)
+      store.hasMoreOlder = true
+      // 每页都拿满 50 条新 id（hasMoreOlder 恒真）——只能靠轮次上限收敛
+      let call = 0
+      mockGetSessionMessages.mockImplementation(async () => msgs(50, 1000 + call++ * 50).reverse())
+
+      const found = await store.revealMessage('m-not-exist')
+
+      expect(found).toBe(false)
+      expect(mockGetSessionMessages.mock.calls.length).toBeLessThanOrEqual(50)
+      expect(mockGetSessionMessages.mock.calls.length).toBe(50)
+    })
+
+    it('切会话复位懒加载状态（不沿用旧会话的「还有更早」）', () => {
+      store.sessions = [mockSession, { ...mockSession, id: 's2' }]
+      store.activeSessionId = 's1'
+      store.hasMoreOlder = true
+      store.loadingOlder = true
+      store.olderError = '上次失败'
+
+      store.joinSession('s2')
+
+      expect(store.hasMoreOlder).toBe(false)
+      expect(store.loadingOlder).toBe(false)
+      expect(store.olderError).toBeNull()
+    })
+  })
+
+  // ─── T3：分组状态、动作与事件投影（会话管理 v2）────────────────────
+  describe('T3 分组', () => {
+    const groupsFixture = [
+      {
+        id: 'g1',
+        name: '小说连载',
+        collapsed: false,
+        createdAt: '2026-01-01T00:00:00.000Z',
+        updatedAt: '2026-01-01T00:00:00.000Z',
+        sessionCount: 1,
+      },
+      {
+        id: 'g2',
+        name: '归档',
+        collapsed: true,
+        createdAt: '2026-01-02T00:00:00.000Z',
+        updatedAt: '2026-01-02T00:00:00.000Z',
+        sessionCount: 0,
+      },
+    ]
+
+    const grouped = (id: string, groupId: string | null, updatedAt: string): any => ({
+      id,
+      title: `会话 ${id}`,
+      agentIds: ['a1'],
+      broadcastMode: false,
+      createdAt: updatedAt,
+      updatedAt,
+      groupId,
+    })
+
+    it('fetchGroups 写入活组（服务端序）', async () => {
+      mockGetSessionGroups.mockResolvedValue({ groups: groupsFixture })
+      await store.fetchGroups()
+      expect(store.groups.map((g) => g.id)).toEqual(['g1', 'g2'])
+    })
+
+    it('fetchGroups 失败不抛错、不覆盖已有组（二级数据静默降级）', async () => {
+      store.groups = groupsFixture
+      mockGetSessionGroups.mockRejectedValue(new Error('boom'))
+      await expect(store.fetchGroups()).resolves.toBeUndefined()
+      expect(store.groups).toHaveLength(2)
+    })
+
+    it('fetchData 顺带拉组（独立失败域：组失败不阻断会话列表）', async () => {
+      mockGetAgents.mockResolvedValue([])
+      mockGetSessions.mockResolvedValue([mockSession])
+      mockGetSessionGroups.mockResolvedValue({ groups: groupsFixture })
+      await store.fetchData()
+      expect(store.sessions).toHaveLength(1)
+      expect(store.groups.map((g) => g.id)).toEqual(['g1', 'g2'])
+    })
+
+    it('moveSessionToGroup：只改 groupId，不重排（updatedAt 序不由前端触碰）', async () => {
+      const a = grouped('s1', null, '2026-01-03T00:00:00.000Z')
+      const b = grouped('s2', null, '2026-01-01T00:00:00.000Z')
+      store.sessions = [a, b]
+      mockMoveSessionToGroup.mockResolvedValue({ ...a, groupId: 'g1' })
+
+      await store.moveSessionToGroup('s1', 'g1')
+
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2'])
+      expect(store.sessions[0]!.groupId).toBe('g1')
+      expect(store.sessions[0]!.updatedAt).toBe(a.updatedAt)
+    })
+
+    it('batchMoveToGroup：一次动作逐条 PATCH，全部成功后更新 groupId 且保持顺序', async () => {
+      store.sessions = [
+        grouped('s1', null, '2026-01-03T00:00:00.000Z'),
+        grouped('s2', null, '2026-01-02T00:00:00.000Z'),
+      ]
+      mockMoveSessionToGroup.mockImplementation(async (id: string, groupId: string | null) => ({
+        id,
+        groupId,
+      }))
+
+      await store.batchMoveToGroup(['s1', 's2'], 'g1')
+
+      expect(mockMoveSessionToGroup).toHaveBeenCalledTimes(2)
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2'])
+      expect(store.sessions.every((s) => s.groupId === 'g1')).toBe(true)
+    })
+
+    it('deleteGroup(false) 仅解散：组消失、会话回未分组、顺序不变', async () => {
+      store.groups = groupsFixture
+      store.sessions = [grouped('s1', 'g1', '2026-01-03T00:00:00.000Z')]
+      mockDeleteSessionGroup.mockResolvedValue({ mode: 'dissolve', id: 'g1' })
+
+      await store.deleteGroup('g1', false)
+
+      expect(mockDeleteSessionGroup).toHaveBeenCalledWith('g1', false)
+      expect(store.groups.map((g) => g.id)).toEqual(['g2'])
+      expect(store.sessions[0]!.groupId).toBeNull()
+      expect(store.sessions[0]!.id).toBe('s1')
+    })
+
+    it('deleteGroup(true) 整组进回收站：同批会话移出列表、活跃会话切走', async () => {
+      store.groups = groupsFixture
+      store.sessions = [
+        grouped('s1', 'g1', '2026-01-03T00:00:00.000Z'),
+        grouped('s2', null, '2026-01-02T00:00:00.000Z'),
+      ]
+      store.activeSessionId = 's1'
+      mockDeleteSessionGroup.mockResolvedValue({ mode: 'trash', id: 'g1' })
+      // 活跃会话随组进回收站 → 切到 s2 触发 fetchSessions（第六条路径）：服务端只剩 s2
+      mockGetSessions.mockResolvedValue([grouped('s2', null, '2026-01-02T00:00:00.000Z')])
+
+      await store.deleteGroup('g1', true)
+
+      expect(mockDeleteSessionGroup).toHaveBeenCalledWith('g1', true)
+      expect(store.sessions.map((s) => s.id)).toEqual(['s2'])
+      expect(store.activeSessionId).toBe('s2')
+    })
+
+    it('trashSessions 显式关闸：不落到旧物理 DELETE，逐条返回未启用', async () => {
+      store.sessions = [
+        grouped('s1', null, '2026-01-03T00:00:00.000Z'),
+        grouped('s2', null, '2026-01-02T00:00:00.000Z'),
+      ]
+
+      // 默认 TRASH_ENABLED=true；显式传 false = T2 前守卫的等价值
+      const failed = await store.trashSessions(['s1', 's2'], { enabled: false })
+
+      // 关键判别力：关闸时一条删除 API 都不发
+      expect(mockDeleteSession).not.toHaveBeenCalled()
+      expect(failed).toEqual([
+        { id: 's1', message: '回收站暂未启用' },
+        { id: 's2', message: '回收站暂未启用' },
+      ])
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2'])
+    })
+
+    it('逐条删除的部分失败：一条抛错不整批回滚，失败项带原因（T2 接线后复用）', async () => {
+      const { removeSessionsSequentially } = await import('./chat.js')
+      const remove = vi.fn(async (id: string) => {
+        if (id === 's2') throw new Error('会话正在执行')
+        return { ok: true }
+      })
+
+      const failed = await removeSessionsSequentially(['s1', 's2', 's1'], remove)
+
+      // 去重后逐条执行：s1 成功、s2 失败；s1 不会被重复调用
+      expect(remove.mock.calls).toEqual([['s1'], ['s2']])
+      expect(failed).toEqual([{ id: 's2', message: '会话正在执行' }])
+    })
+
+    it('setGroupCollapsed：PATCH 落服务端并回写；失败回滚折叠态', async () => {
+      store.groups = groupsFixture.map((g) => ({ ...g }))
+      mockUpdateSessionGroup.mockResolvedValue({ ...groupsFixture[0]!, collapsed: true })
+
+      await store.setGroupCollapsed('g1', true)
+
+      expect(mockUpdateSessionGroup).toHaveBeenCalledWith('g1', { collapsed: true })
+      expect(store.groups[0]!.collapsed).toBe(true)
+
+      mockUpdateSessionGroup.mockRejectedValueOnce(new Error('boom'))
+      await expect(store.setGroupCollapsed('g1', false)).rejects.toThrow('boom')
+      expect(store.groups[0]!.collapsed).toBe(true)
+    })
+
+    it('移到折叠组 → 自动展开目标组（否则刚移过去的行立刻不可见）', async () => {
+      store.groups = [
+        { ...groupsFixture[1]!, collapsed: true },
+        { ...groupsFixture[0]!, collapsed: false },
+      ]
+      store.sessions = [grouped('s1', null, '2026-01-03T00:00:00.000Z')]
+      mockMoveSessionToGroup.mockResolvedValue({ id: 's1', groupId: 'g2' })
+      mockUpdateSessionGroup.mockResolvedValue({ ...groupsFixture[1]!, collapsed: false })
+
+      await store.moveSessionToGroup('s1', 'g2')
+
+      expect(mockUpdateSessionGroup).toHaveBeenCalledWith('g2', { collapsed: false })
+      expect(store.groups.find((g) => g.id === 'g2')!.collapsed).toBe(false)
+    })
+
+    it('移动到不存在的分组 → moveActionError 翻成人话（原始码不甩给用户）', async () => {
+      const { moveActionError } = await import('./chat.js')
+      expect(moveActionError({ body: { error: 'GROUP_NOT_FOUND' } })).toBe('分组不存在或已被删除')
+      expect(moveActionError({ body: { error: 'SESSION_BUSY' } })).toBe('会话正在执行，无法移动')
+    })
+
+    it('批量删除部分失败：两条都点名、原因翻成人话（不吞第二条）', async () => {
+      const { formatTrashFailures, trashFailureReason } = await import('./chat.js')
+      const failed = [
+        { id: 's1', message: trashFailureReason({ body: { error: 'SESSION_BUSY' } }) },
+        { id: 's2', message: trashFailureReason({ body: { error: 'SESSION_BOUND' } }) },
+      ]
+
+      const text = formatTrashFailures(failed, (id) => (id === 's1' ? '甲会话' : '乙会话'))
+
+      expect(text).toContain('2 个会话未能移入回收站')
+      expect(text).toContain('「甲会话」正在执行')
+      expect(text).toContain('「乙会话」已绑定外部群')
+    })
+
+    // ─── T4 回收站：单删撤销 / 两段投影 / 恢复清除 ───────────────────
+
+    const trashEntry = (over: Partial<TrashEntry> = {}): TrashEntry => ({
+      kind: 'session',
+      id: 's1',
+      name: '会话 s1',
+      deletedAt: '2026-01-05T00:00:00.000Z',
+      purgeAfter: '2026-01-12T00:00:00.000Z',
+      daysLeft: 7,
+      sessionCount: 1,
+      messageCount: 3,
+      groupId: null,
+      groupName: null,
+      ...over,
+    })
+
+    it('fetchData 顺带拉回收站（头行回收站按钮的初值，独立失败域）', async () => {
+      mockGetAgents.mockResolvedValue([])
+      mockGetSessions.mockResolvedValue([mockSession])
+      mockGetTrash.mockResolvedValue({
+        entries: [trashEntry(), trashEntry({ kind: 'group', id: 'g1', name: '小说连载' })],
+      })
+
+      await store.fetchData()
+
+      expect(store.trashEntries).toHaveLength(2)
+    })
+
+    it('单删成功 → 5 秒撤销 toast；撤销后会话按 updatedAt 插回列表', async () => {
+      vi.useFakeTimers()
+      try {
+        const s1 = grouped('s1', null, '2026-01-03T00:00:00.000Z')
+        const s2 = grouped('s2', null, '2026-01-02T00:00:00.000Z')
+        store.sessions = [s1, s2]
+        store.activeSessionId = 's1'
+        mockDeleteSession.mockResolvedValue({
+          id: 's1',
+          deletedAt: '2026-01-05T00:00:00.000Z',
+          purgeAfter: '2026-01-12T00:00:00.000Z',
+        })
+        mockRestoreSession.mockResolvedValue({ session: s1, groupId: null })
+        mockGetSessions.mockResolvedValue([s1, s2])
+
+        await store.trashSessions(['s1'], { undo: true })
+
+        expect(store.undoToast).toMatchObject({ sessionId: 's1', daysLeft: 7 })
+        expect(store.activeSessionId).toBe('s2')
+
+        await store.undoLastTrash()
+
+        expect(store.undoToast).toBeNull()
+        expect(mockRestoreSession).toHaveBeenCalledWith('s1')
+        expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2'])
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('撤销 toast 5 秒自动消失；新单删替换旧计时器', async () => {
+      vi.useFakeTimers()
+      try {
+        store.sessions = [
+          grouped('s1', null, '2026-01-03T00:00:00.000Z'),
+          grouped('s2', null, '2026-01-02T00:00:00.000Z'),
+        ]
+        mockDeleteSession.mockResolvedValue({ id: 's1', deletedAt: 'x', purgeAfter: 'y' })
+
+        await store.trashSessions(['s1'], { undo: true })
+        vi.advanceTimersByTime(4999)
+        expect(store.undoToast).not.toBeNull()
+        vi.advanceTimersByTime(1)
+        expect(store.undoToast).toBeNull()
+
+        // 新单删开新窗口
+        await store.trashSessions(['s2'], { undo: true })
+        expect(store.undoToast).toMatchObject({ sessionId: 's2' })
+        vi.advanceTimersByTime(4999)
+        expect(store.undoToast).not.toBeNull()
+      } finally {
+        vi.useRealTimers()
+      }
+    })
+
+    it('批量删除不提供撤销（只有单条行删除才开 toast）', async () => {
+      store.sessions = [
+        grouped('s1', null, '2026-01-03T00:00:00.000Z'),
+        grouped('s2', null, '2026-01-02T00:00:00.000Z'),
+      ]
+      mockDeleteSession.mockResolvedValue({ id: 's1', deletedAt: 'x', purgeAfter: 'y' })
+
+      await store.trashSessions(['s1', 's2'])
+
+      expect(store.undoToast).toBeNull()
+      expect(store.sessions).toEqual([])
+    })
+
+    it('恢复单条：条目移出回收站、会话回列表；404 时提示并重拉回收站（不静默）', async () => {
+      const s1 = grouped('s1', null, '2026-01-03T00:00:00.000Z')
+      store.trashEntries = [trashEntry()]
+      mockRestoreSession.mockResolvedValueOnce({ session: s1, groupId: null })
+      mockGetSessions.mockResolvedValue([{ ...s1, lastMessageAt: '2026-01-03T09:00:00.000Z' }])
+
+      await store.restoreTrashSession('s1')
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(store.trashEntries).toEqual([])
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1'])
+
+      // 已被另一 tab 清掉 → 404：可见提示 + 重拉
+      store.trashEntries = [trashEntry({ id: 's9', name: '旧会话' })]
+      mockRestoreSession.mockRejectedValueOnce({
+        status: 404,
+        message: '资源不存在：Session not in trash',
+      })
+      const ok = await store.restoreTrashSession('s9')
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(ok).toBe(false)
+      expect(store.errorMessage).toContain('过期或已被清除')
+      expect(mockGetTrash).toHaveBeenCalled()
+    })
+
+    it('恢复 / 撤销后重拉列表回填行内时间（恢复响应不带 lastMessageAt）', async () => {
+      const s1 = grouped('s1', null, '2026-01-03T00:00:00.000Z')
+      mockRestoreSession.mockResolvedValue({ session: s1, groupId: null })
+      mockGetSessions.mockResolvedValue([{ ...s1, lastMessageAt: '2026-01-03T09:30:00.000Z' }])
+
+      // 撤销路径：toast 指向刚删的会话
+      store.sessions = [s1]
+      store.undoToast = { sessionId: 's1', title: '会话 s1', daysLeft: 7 }
+      expect(await store.undoLastTrash()).toBe(true)
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions.find((s) => s.id === 's1')!.lastMessageAt).toBe(
+        '2026-01-03T09:30:00.000Z'
+      )
+
+      // 恢复路径：从回收站恢复单条
+      mockGetSessions.mockClear()
+      store.sessions = []
+      store.trashEntries = [trashEntry()]
+      expect(await store.restoreTrashSession('s1')).toBe(true)
+      await new Promise((r) => setTimeout(r, 0))
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions.find((s) => s.id === 's1')!.lastMessageAt).toBe(
+        '2026-01-03T09:30:00.000Z'
+      )
+    })
+
+    it('恢复整组：同批会话回列表、组重拉（组名可能被改成「（恢复）」）', async () => {
+      const s1 = grouped('s1', 'g1', '2026-01-03T00:00:00.000Z')
+      store.trashEntries = [trashEntry({ kind: 'group', id: 'g1', name: '小说连载' })]
+      mockRestoreSessionGroup.mockResolvedValue({ group: groupsFixture[0], sessions: [s1] })
+      mockGetSessionGroups.mockResolvedValue({ groups: groupsFixture })
+      mockGetSessions.mockResolvedValue([{ ...s1, lastMessageAt: '2026-01-03T08:00:00.000Z' }])
+
+      const ok = await store.restoreTrashGroup('g1')
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(ok).toBe(true)
+      expect(store.trashEntries).toEqual([])
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1'])
+      expect(mockGetSessionGroups).toHaveBeenCalled()
+      // 整组恢复同批回填行内时间：恢复响应不带 lastMessageAt，必须靠 fetchSessions
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions[0]!.lastMessageAt).toBe('2026-01-03T08:00:00.000Z')
+    })
+
+    it('永久删除单条 / 清空回收站：条目同步移除', async () => {
+      store.trashEntries = [trashEntry({ id: 's1' }), trashEntry({ id: 's2' })]
+      mockPurgeSession.mockResolvedValue({ id: 's1' })
+
+      expect(await store.purgeTrashSession('s1')).toBe(true)
+      expect(store.trashEntries.map((e) => e.id)).toEqual(['s2'])
+
+      mockEmptyTrash.mockResolvedValue({ purged: { groups: 0, sessions: 1 } })
+      expect(await store.emptyTrash()).toBe(true)
+      expect(store.trashEntries).toEqual([])
+    })
+
+    it('session-restored / session-purged 广播 → 列表与回收站投影（多 tab）', async () => {
+      const s1 = grouped('s1', null, '2026-01-03T00:00:00.000Z')
+      const s2 = grouped('s2', null, '2026-01-02T00:00:00.000Z')
+      store.sessions = [s2]
+      mockGetSessions.mockResolvedValue([s1, s2])
+      const restored = mockOn.mock.calls.find((c) => c[0] === 'session-restored')?.[1] as (d: {
+        groupId: string | null
+        sessions: SessionConfig[]
+      }) => void
+
+      restored({ groupId: null, sessions: [s1] })
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(store.sessions.map((s) => s.id)).toEqual(['s1', 's2'])
+      expect(mockGetTrash).toHaveBeenCalled()
+      expect(mockGetSessions).toHaveBeenCalled()
+
+      const purged = mockOn.mock.calls.find((c) => c[0] === 'session-purged')?.[1] as (d: {
+        sessionIds: string[]
+        groupIds: string[]
+      }) => void
+      purged({ sessionIds: ['s1'], groupIds: [] })
+      expect(mockGetTrash).toHaveBeenCalledTimes(2)
+    })
+
+    it('另一 tab 恢复 / 清除同一条 → 本 tab 撤销 toast 自动撤（不留死入口）', () => {
+      const restored = mockOn.mock.calls.find((c) => c[0] === 'session-restored')?.[1] as (d: {
+        groupId: string | null
+        sessions: SessionConfig[]
+      }) => void
+      store.undoToast = { sessionId: 's1', title: '会话 s1', daysLeft: 7 }
+      restored({ groupId: null, sessions: [grouped('s1', null, '2026-01-03T00:00:00.000Z')] })
+      expect(store.undoToast).toBeNull()
+
+      const purged = mockOn.mock.calls.find((c) => c[0] === 'session-purged')?.[1] as (d: {
+        sessionIds: string[]
+        groupIds: string[]
+      }) => void
+      store.undoToast = { sessionId: 's2', title: '会话 s2', daysLeft: 7 }
+      purged({ sessionIds: ['s2'], groupIds: [] })
+      expect(store.undoToast).toBeNull()
+    })
+
+    it('fetchTrash 失败 → 保留旧条目并置错误态；下次成功清除错误', async () => {
+      store.trashEntries = [trashEntry()]
+      mockGetTrash.mockRejectedValueOnce(new Error('boom'))
+      await store.fetchTrash()
+      expect(store.trashLoadError).toBe('boom')
+      // 失败不清空旧读数（旧条目好过伪装成「空的」）
+      expect(store.trashEntries).toHaveLength(1)
+
+      mockGetTrash.mockResolvedValueOnce({ entries: [] })
+      await store.fetchTrash()
+      expect(store.trashLoadError).toBeNull()
+      expect(store.trashEntries).toEqual([])
+    })
+
+    it('删当前会话 → 切到下一条可见会话，跳过折叠组里的隐藏行', async () => {
+      store.groups = [
+        { ...groupsFixture[1]!, collapsed: true },
+        { ...groupsFixture[0]!, collapsed: false },
+      ]
+      store.sessions = [
+        grouped('hidden', 'g2', '2026-01-03T00:00:00.000Z'),
+        grouped('visible', 'g1', '2026-01-02T00:00:00.000Z'),
+        grouped('next', 'g1', '2026-01-01T00:00:00.000Z'),
+      ]
+      store.activeSessionId = 'visible'
+      mockDeleteSession.mockResolvedValue({ ok: true })
+
+      await store.deleteSession('visible')
+
+      expect(store.activeSessionId).toBe('next')
+    })
+
+    it('删当前会话且剩余全在折叠组 → 空态，不切到不可见的行', async () => {
+      store.groups = [{ ...groupsFixture[1]!, collapsed: true }]
+      store.sessions = [
+        grouped('hidden', 'g2', '2026-01-03T00:00:00.000Z'),
+        grouped('visible', 'g2', '2026-01-02T00:00:00.000Z'),
+      ]
+      store.activeSessionId = 'visible'
+      mockDeleteSession.mockResolvedValue({ ok: true })
+
+      await store.deleteSession('visible')
+
+      expect(store.activeSessionId).toBeNull()
+    })
+
+    it('session-trashed 广播 → 会话与组同时从列表移除（多 tab 投影，钉实际 wire 名）', () => {
+      store.sessions = [
+        grouped('s1', 'g1', '2026-01-03T00:00:00.000Z'),
+        grouped('s2', 'g1', '2026-01-02T00:00:00.000Z'),
+      ]
+      store.groups = groupsFixture
+      const handler = mockOn.mock.calls.find((c) => c[0] === 'session-trashed')?.[1] as (d: {
+        sessionIds: string[]
+        groupIds: string[]
+      }) => void
+
+      handler({ sessionIds: ['s1', 's2'], groupIds: ['g1'] })
+
+      expect(store.sessions).toEqual([])
+      expect(store.groups.map((g) => g.id)).toEqual(['g2'])
+    })
+
+    it('groups-changed 广播 → 组与会话双刷（另一 tab 移动会话后行落到新组）', async () => {
+      store.groups = groupsFixture.map((g) => ({ ...g }))
+      store.sessions = [grouped('s1', 'g1', '2026-01-03T00:00:00.000Z')]
+      mockGetSessionGroups.mockResolvedValue({ groups: groupsFixture })
+      mockGetSessions.mockResolvedValue([grouped('s1', 'g2', '2026-01-03T00:00:00.000Z')])
+      const handler = mockOn.mock.calls.find((c) => c[0] === 'groups-changed')?.[1] as () => void
+
+      handler()
+      await new Promise((r) => setTimeout(r, 0))
+
+      expect(mockGetSessionGroups).toHaveBeenCalled()
+      expect(mockGetSessions).toHaveBeenCalled()
+      expect(store.sessions[0]!.groupId).toBe('g2')
     })
   })
 })

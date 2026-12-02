@@ -1,6 +1,17 @@
 ---
 name: receive-review
-description: 接收并处理审查反馈。逐项核实审查发现，按严重度分类处理，拒绝表演性同意。Use when another agent's review feedback arrives after a code review. Not for review conclusions that are mergeable (nothing to fix), or when you are the reviewer. Output a fix confirmation table with per-item status and test results.
+description: >
+  接收并处理审查反馈（P1/P2/P3 分类）
+  Use when: another agent's review feedback arrives after a code review.
+  Not for: review conclusions that are mergeable (nothing to fix), or when you are the reviewer.
+  Output: a fix confirmation table with per-item status and test results.
+# prettier-ignore
+triggers:
+  - "处理反馈"
+  - "审查反馈"
+  - "返工"
+  - "修复确认"
+  - "逐项回应"
 ---
 
 # receive-review
@@ -84,9 +95,11 @@ description: 接收并处理审查反馈。逐项核实审查发现，按严重�
 | P3-1 | P3 | {描述} | ❌ dropped | 理由: {为什么不修} |
 
 测试: pnpm test → N passed, 0 failed
-
-@审查者 修复完成，请确认
 ```
+
+**投递**：修复完成后用 `post_message` 投给本次审查猫——`targetCats` 传实际审查猫的完整猫名；`post_message` 没有独立的正文参数，把这份修复确认（含「修复完成，请确认」一句）作为回复正文投出去。
+
+**不要写行首 `@` 角色占位符**：技能正文由 `read_skill` 读盘原样返回，不走占位符替换——模板里的字面占位符（`@` 加角色名）不是可执行的投递指令。模型把它抄进回复正文时，解析层会先做一次角色占位符归一，但代码块内的内容会被剥离、会话里没有对应角色时也不归一，两种情况都静默丢单。投递一律用 `post_message`，不依赖文本解析。
 
 ## 禁止的行为
 
@@ -100,7 +113,7 @@ description: 接收并处理审查反馈。逐项核实审查发现，按严重�
 
 ## 衔接
 
-- 修复完成 → 通知审查者确认
+- 修复完成 → 复核确认
 - 审查者确认 ✅ → 可以合并
 - 审查者仍不满意 → 回到步骤 1（新一轮）
 - 3 轮未收敛 → 升级到设计重新评估

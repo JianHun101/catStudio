@@ -2,7 +2,7 @@
 import { ref, computed, watch, nextTick, onMounted, onUnmounted } from 'vue'
 import type { Directive } from 'vue'
 import type { Message, StreamSegment, ToolCallInfo, ExecutionMeta } from '@cat-study/shared'
-import { useChatStore, type AgentStatusEntry } from '@/stores/chat'
+import { useChatStore, isNonPersistedSynthetic, type AgentStatusEntry } from '@/stores/chat'
 import { useMention } from '@/composables/useMention'
 import { useSkillCommand } from '@/composables/useSkillCommand'
 import { useTheme } from '@/composables/useTheme'
@@ -10,7 +10,7 @@ import { renderMarkdown } from '@/utils/markdown'
 import { parseThinkingBlocks } from '@/utils/thinking'
 import { resolveDisplayPlaceholders } from '@/utils/rolePlaceholders'
 import { isAgentStoppable, isToolActive, toolAreaSummary } from '@/utils/tools'
-import { normalizeUtc } from '@/utils/time'
+import { normalizeUtc, fmtMsgTime, fmtDateSep } from '@/utils/time'
 import { createLogger } from '@/utils/logger'
 import { api, type MemoryRef, type MemoryRefsEntry } from '@/composables/useApi'
 import { buildMemoryRefView, type MemoryRefView } from '@/utils/memoryRefs'
@@ -20,9 +20,18 @@ import ToolRow from './ToolRow.vue'
 
 const log = createLogger('ChatPanel')
 
-const props = defineProps<{
-  leftSidebarOpen: boolean
-}>()
+const props = withDefaults(
+  defineProps<{
+    leftSidebarOpen: boolean
+    /**
+     * 中心区切到回收站时为 true（App 用 `v-show` 隐藏本组件，**不卸载**）。
+     * 隐藏期间草稿/粘贴图/`sending` 等本地态原样保留；只有滚动位置会因
+     * `display:none` 丢失，由下面的 watch 在切回时恢复。
+     */
+    hidden?: boolean
+  }>(),
+  { hidden: false }
+)
 
 const emit = defineEmits<{
   toggleLeftSidebar: []
@@ -75,31 +84,9 @@ function normalizeDateTime(raw: string | number): string {
   return normalizeUtc(raw)
 }
 
-function formatTime(isoString: string): string {
-  try {
-    const d = new Date(normalizeDateTime(isoString))
-    if (isNaN(d.getTime())) return ''
-    return d.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' })
-  } catch {
-    return ''
-  }
-}
-
-function formatDate(isoString: string): string {
-  try {
-    const d = new Date(normalizeDateTime(isoString))
-    if (isNaN(d.getTime())) return ''
-    const now = new Date()
-    const isToday = d.toDateString() === now.toDateString()
-    if (isToday) return '今天'
-    const yesterday = new Date(now)
-    yesterday.setDate(yesterday.getDate() - 1)
-    if (d.toDateString() === yesterday.toDateString()) return '昨天'
-    return `${d.getMonth() + 1}月${d.getDate()}日`
-  } catch {
-    return ''
-  }
-}
+// 消息时间戳 / 分隔线的格式逻辑**不在此实现**——唯一真相源是 `utils/time.ts` 的
+// `fmtMsgTime` / `fmtDateSep`（同源的格式化曾在本文件与 `EvaluationView.vue` 各存一份，
+// R5 起逐块收成单源）。本文件只负责「取一次 `now` 并下发到视图模型」。
 
 /** 哪些下标需要显示日期分隔线 */
 const dateSepIndices = computed(() => {
@@ -270,7 +257,7 @@ function replyTimerFor(agentId: string): { startedAt: number; lastBeatAt: number
  * 占位气泡数据源：**有计时锚点、无流式内容**的执行。
  *
  * 覆盖三类没有 `AGENT_TYPING` 的窗口：A2A（猫 @ 猫，没有用户消息状态行可挂）、
- * headless 适配器（整轮不 yield chunk）、首个 chunk 到达前的上下文组装阶段。
+ * 首个 chunk 到达前的上下文组装与整步思考阶段、非流式路径（全程不产出流式内容）。
  * 与 `activeTypingStates` 互斥（同一条目不会既流式又占位）——首个 chunk 到达后
  * `typingStates` 有条目，本 list 自然剔除该 agent，气泡切换但计时同源不重置。
  *
@@ -357,6 +344,97 @@ function scrollToBottom(smooth = false): void {
   }
 }
 
+// ─── 懒加载更早历史（向上滚动触发 + 滚动锚定）────────────
+/** 距容器顶部小于此值且本次在向上滚，才拉更早一页（300 ≈ 一屏高处提前量） */
+const OLDER_TRIGGER_DISTANCE = 300
+/** 上一次真实滚动的 scrollTop——「向上滚」的判据；切会话复位，防首帧钳位滚动被误读 */
+let lastScrollTop = 0
+
+/**
+ * 「已到会话开头」的渲染前提：至少一条**落库**消息。
+ *
+ * 真实空会话也必有 `welcome-*` 合成消息（`activeMessages.length > 0` 恒真），若只按长度判，
+ * 新会话会显示「已到会话开头」——那是终点提示，不是空场提示。
+ */
+const hasRealMessages = computed(() =>
+  store.activeMessages.some((m) => !isNonPersistedSynthetic(m))
+)
+
+/**
+ * 主消息区滚动：贴底跟随的判据 + 向上滚到近顶时拉一页更早历史。
+ *
+ * **只在用户主动向上滚时触发**：初次挂载 / 切会话 / 追加新消息都是程序性位移
+ * （scrollTop 不变或增大），若只判「scrollTop < 300」一进长会话就会把全历史拉光。
+ *
+ * 前插会让内容整体下移，故加载前记 `scrollHeight`、加载后把差值补进 `scrollTop`——
+ * 用户正在读的那一行留在原位（滚动锚定），否则视口会突然跳到别处。
+ *
+ * `checkScrollPosition()` 必须在 `await` **之前**先跑一次：翻页可能耗时，等待期间到达的
+ * 新消息要按「用户已滚上去」处理（显示「N 条新消息」），而不是拿旧的贴底判定去抢滚动条。
+ */
+async function onMessagesScroll(): Promise<void> {
+  const el = chatContainer.value
+  if (el) {
+    const prevTop = lastScrollTop
+    lastScrollTop = el.scrollTop
+    if (
+      el.scrollTop < OLDER_TRIGGER_DISTANCE &&
+      el.scrollTop < prevTop &&
+      store.hasMoreOlder &&
+      !store.loadingOlder
+    ) {
+      const beforeHeight = el.scrollHeight
+      const beforeTop = el.scrollTop
+      // 先落「是否贴底」的判定，再等网络（末尾再算一次兜底）
+      checkScrollPosition()
+      await store.loadOlderMessages()
+      await nextTick()
+      if (chatContainer.value === el) {
+        // 只补「新增内容」的高度：页内容为空时 delta=0，不产生位移
+        el.scrollTop = beforeTop + (el.scrollHeight - beforeHeight)
+        lastScrollTop = el.scrollTop
+      }
+    }
+  }
+  checkScrollPosition()
+}
+
+// ─── 回收站切换（App 用 v-show 隐藏）时的阅读位置保持 ──────────
+//
+// 进回收站只是隐藏本组件、**不卸载**（草稿、粘贴图、在途发送守卫都靠这一点）。
+// 但 `display:none` 期间滚动容器的 `scrollTop` 会被浏览器丢掉，切回后一律回到顶部/底部；
+// 故隐藏前记位置、切回后下一帧恢复。隐藏前本来就贴底的话直接贴回底——期间可能到了
+// 新消息，恢复到旧 scrollTop 会停在半截、看着像「卡住了」。
+let savedScrollTop = 0
+let savedAtBottom = true
+/** 隐藏前的会话 id：隐藏期间当前会话可能被别的 tab 删掉、store 已切到新会话，
+ *  此时把旧会话的 scrollTop 恢复到新会话会停在半截——判据见下方 watch。 */
+let savedSessionId: string | null = null
+
+watch(
+  () => props.hidden,
+  async (hidden, wasHidden) => {
+    if (hidden) {
+      savedScrollTop = chatContainer.value?.scrollTop ?? 0
+      savedAtBottom = isAtBottom.value
+      savedSessionId = store.activeSessionId
+      return
+    }
+    if (!wasHidden) return
+    await nextTick()
+    // 隐藏期间换过会话（或本来就贴底）：旧位置不属于当前内容，贴底比「恢复到半截」正确。
+    if (savedAtBottom || store.activeSessionId !== savedSessionId) {
+      scrollToBottom()
+      return
+    }
+    const el = chatContainer.value
+    if (!el) return
+    el.scrollTop = savedScrollTop
+    lastScrollTop = el.scrollTop
+    checkScrollPosition()
+  }
+)
+
 // New messages arrive → scroll if at bottom; otherwise show indicator
 // watch 源用最后一条消息 id（比 length 精确：消息内容更新不改 id 不触发滚动）。
 // C5 移除其中「隐式当成功」的 sending 复位——按钮复位改由 store.sendStatus 独占驱动。
@@ -399,6 +477,9 @@ watch(
 watch(
   () => store.activeSessionId,
   () => {
+    // 懒加载锚点复位：切会话时容器 scrollTop 会被钳回 0，不重置上一次读数的话，
+    // 这个「钳位」会被误判成用户向上滚 → 一进会话就把历史拉光
+    lastScrollTop = 0
     setTimeout(() => scrollToBottom(), 50)
   }
 )
@@ -411,6 +492,57 @@ watch(
     if (isAtBottom.value) scrollToBottom()
   }
 )
+
+// ─── 主消息区贴底的尺寸观测（RO）─────────────
+// 上面四个 watch 是「事件源穷举」写法：每新增一条会让内容长高的渲染路径都得记得补一个
+// watch，漏一个就静默失效。实测漏掉的是三个**迟到**来源——SESSION_HISTORY 权威校正
+// （messages 整体替换且末条 id 不变时 lastMessageId watch 不触发）、执行元数据回填
+// （执行回来给气泡补 footer，每个长高一截）、图片解码（dataURL 撑开）。尺寸观测一个点
+// 天然覆盖全部来源，判据与折叠块那节完全相同（见下）。既有四个 watch **全保留**：
+// 新消息指示器（newMessageCount/showScrollDown）语义归它们，RO 只补「尺寸增长时维持贴底」。
+//
+// ⚠️ 观测目标是**内容元素** `.chat-messages-inner`，**不是**滚动容器 `chatContainer`：
+// 容器的 clientHeight 被视口钉死，观测它 RO 永不触发（本单最易踩的陷阱）。
+//
+// ⚠️ 写侧只读 sticky 位、不写：`isAtBottom` 的唯一更新口仍是真滚动
+// （`checkScrollPosition`）。内容增长不产生 scroll 事件，故不会把「刚长出来」误读成
+// 「用户滚上去了」——这正是折叠块那节记录的冷启动失效（纯几何判据会把「内容刚溢出」
+// 判成「用户滚上去了」，此后跟随一次都不触发）。
+function stickMessagesToBottom(): void {
+  // I2 让位：用户滚上去过就不抢滚动条，直到他自己滚回底部（I3，由 checkScrollPosition 复位）。
+  if (!isAtBottom.value) return
+  const el = chatContainer.value
+  if (!el) return
+  // behavior:'auto'——迟到增长往往是整列平移，平滑滚动既追不上也会与用户手动滚动打架。
+  el.scrollTo({ top: el.scrollHeight, behavior: 'auto' })
+}
+
+// rAF 节流：合并同帧内多次触发起见，并把滚动写推迟到下一帧——滚动条出现/消失会改
+// clientWidth 进而又改内容尺寸，同帧内回写会触发 ResizeObserver loop 告警（与折叠块同因）。
+let msgStickRaf = 0
+
+function scheduleMsgStick(): void {
+  if (msgStickRaf) return
+  msgStickRaf = requestAnimationFrame(() => {
+    msgStickRaf = 0
+    stickMessagesToBottom()
+  })
+}
+
+// 观测的建立/拆除跟随元素生命周期。用 watch 模板 ref 而非指令：折叠块的 Map+配对机制是
+// 为「1 个容器 : N 个折叠体、且折叠体随流式结束被销毁」设计的；主区是 1:1 且元素稳定
+// （`chat-messages-inner` 不在任何 v-if 分支下），一次 watch 就够，且同样覆盖元素被重建的
+// 路径（ref 变 null → 拆旧；ref 变新元素 → 挂新）。组件整体卸载的拆除另在 onUnmounted。
+const messagesInner = ref<HTMLElement>()
+let msgStickRo: ResizeObserver | null = null
+
+watch(messagesInner, (el) => {
+  msgStickRo?.disconnect()
+  msgStickRo = null
+  if (!el) return
+  msgStickRo = new ResizeObserver(() => scheduleMsgStick())
+  msgStickRo.observe(el)
+})
 
 // ─── 思考框内跟进（stick-to-bottom，框内滚动）─────────
 // 流式思考框自己就是有界滚动容器（.stream-fold .stream-fold-body：max-height:220px +
@@ -518,6 +650,14 @@ onUnmounted(() => {
     foldStickRaf = 0
   }
   pendingFoldBodies.clear()
+  // 主消息区 RO 随组件整体卸载拆除：不能只靠 messagesInner 的 watch（ref 归 null 时那条
+  // 回调可能已被 scope.stop() 丢弃），此处显式兜底。
+  msgStickRo?.disconnect()
+  msgStickRo = null
+  if (msgStickRaf) {
+    cancelAnimationFrame(msgStickRaf)
+    msgStickRaf = 0
+  }
   // 在途的记忆引用合并窗口：卸载后不许再发请求（回调持的是已卸载组件的闭包）
   if (memoryRefsTimer) {
     clearTimeout(memoryRefsTimer)
@@ -584,6 +724,29 @@ function onInput(e: Event): void {
   detect(ta.value, ta.selectionStart)
   detectSkill(ta.value, ta.selectionStart)
 }
+
+/**
+ * 输入框随内容长高（默认 2 行，上限 8 行 / 172px 后框内滚动）。
+ *
+ * 先归零成 `auto` 再读 `scrollHeight`——textarea 自身的滚动高度才是内容真实高度；
+ * 不归零时读到的是「当前高度」与内容的较大值，删行后不会缩回去。
+ *
+ * 上限**只在 CSS `max-height` 写一次**，这里只读不算（`getComputedStyle`）：
+ * 解析不出（`none` / 空字符串 → `NaN`）时不钳制。
+ */
+function autoGrow(): void {
+  const ta = textareaRef.value
+  if (!ta) return
+  ta.style.height = 'auto'
+  const cap = Number.parseFloat(window.getComputedStyle(ta).maxHeight)
+  const grown = Number.isNaN(cap) ? ta.scrollHeight : Math.min(ta.scrollHeight, cap)
+  ta.style.height = `${grown}px`
+}
+
+// 覆盖所有改动输入值的路径：键入（v-model）、@/技能补全回填、发送后清空。
+watch(input, () => {
+  void nextTick(autoGrow)
+})
 
 // ─── Image Attachments ──────────────────────
 
@@ -995,8 +1158,8 @@ let memoryRefsSeq = 0
 /**
  * 单次批量口的 id 上限，**必须与 server 的 `MAX_MESSAGE_IDS`（`routes/memory.ts`）同值**——
  * 超限 server 端是一整条 400（不静默截断），那会让整个会话的记忆行全灭。
- * 会话历史本身上限 200（`getSessionHistory` 默认 limit），故只有「长驻会话持续追加到
- * 200 条以上」才触发；触发时**取最近 200 条并留痕**（不静默丢）。
+ * 首屏上限 200（`getSessionHistory` 默认 limit）；懒加载会把总加载量推过 200，超限只取最近
+ * 200 条并留痕（不静默丢）——别把这句读成「全程硬上限」。
  */
 const MEMORY_REFS_MAX_IDS = 200
 
@@ -1271,6 +1434,9 @@ const messageViews = computed<MessageView[]>(() => {
   const rollbackMark = store.rollbackMarks.get(store.activeSessionId ?? '')
   const views: MessageView[] = []
   const next = new Map<string, MessageView>()
+  // 分档参照时刻：整轮取一次，同屏所有消息用同一把尺子（逐条取 `new Date()` 会让
+  // 跨午夜瞬间同一屏出现两个基准）
+  const now = new Date()
   for (let i = 0; i < msgs.length; i++) {
     const msg = msgs[i]
     const agentId = msg.agentId
@@ -1281,7 +1447,7 @@ const messageViews = computed<MessageView[]>(() => {
     const fresh: MessageView = {
       msg,
       showDateSep: sepIndices.has(i),
-      dateText: formatDate(msg.createdAt),
+      dateText: fmtDateSep(msg.createdAt, now),
       grouped: isGrouped(i),
       isLatestUser: msg.role === 'user' && msg.id === lastUserId,
       avatar: avatarFor(msg.role, agentId),
@@ -1292,7 +1458,7 @@ const messageViews = computed<MessageView[]>(() => {
       contextLevel: agentId ? contextLevelFor(agentId) : '',
       execMetaText: execMetaTextFor(msg),
       durationText: msg.durationMs != null ? formatDuration(msg.durationMs) : null,
-      timeText: formatTime(msg.createdAt),
+      timeText: fmtMsgTime(msg.createdAt, now),
       statusEntries: store.messageStatus.get(msg.id) ?? EMPTY_STATUS,
       restartState: restartStateFor(msg),
       restartConfirming: store.confirmingRestartMessageId === msg.id,
@@ -1380,8 +1546,8 @@ const messageViews = computed<MessageView[]>(() => {
     </div>
 
     <!-- Messages -->
-    <div ref="chatContainer" class="chat-messages-wrapper" @scroll.passive="checkScrollPosition">
-      <div class="chat-messages-inner" aria-live="polite">
+    <div ref="chatContainer" class="chat-messages-wrapper" @scroll.passive="onMessagesScroll">
+      <div ref="messagesInner" class="chat-messages-inner" aria-live="polite">
         <!-- 80% 告警横幅：任一 agent 上下文超过告警线（实时数据驱动，阈值来自配置） -->
         <div v-if="warnedAgents.length" class="context-warning-banner" role="alert">
           ⚠️ {{ warnedAgentsText }}
@@ -1423,6 +1589,28 @@ const messageViews = computed<MessageView[]>(() => {
           <p v-if="store.sessions.length > 0">从左侧选择一个会话开始聊天</p>
           <p v-else>点击左下角按钮创建一个新会话</p>
           <p class="empty-hint">在消息中使用 @猫咪名字 来指定谁来回复</p>
+        </div>
+
+        <!-- 懒加载状态条（C-1 / C-3）：正在向前翻页 / 失败可重试 / 已到会话开头。
+             末态只在**至少一条落库消息**时显示——真实空会话必有 welcome 合成消息，
+             只按条数判会把「空场」显示成「翻到了开头」。loadingOlder 优先级最高。 -->
+        <div v-if="store.loadingOlder" class="older-status" role="status">正在加载更早消息…</div>
+        <!-- 点击重试**不做 JS 锚定补偿**：用户点它就是要看刚补进来的更早内容，视口停在原处即可；
+             滚轮触发的路径才走 `onMessagesScroll` 的高度差补偿。真机观测到的 −42px 是错误按钮
+             消失的高度，不能当作原生 scroll anchoring 的证据（更不是本组件补了位移）。 -->
+        <button
+          v-else-if="store.olderError"
+          type="button"
+          class="older-status older-status-error"
+          @click="store.loadOlderMessages()"
+        >
+          加载更早消息失败，点此重试
+        </button>
+        <div
+          v-else-if="!store.hasMoreOlder && hasRealMessages"
+          class="older-status older-status-done"
+        >
+          已到会话开头
         </div>
 
         <TransitionGroup name="msg">
@@ -1656,140 +1844,150 @@ const messageViews = computed<MessageView[]>(() => {
       </div>
     </div>
 
-    <!-- Input：外层铺满主区（边框/底色通栏），内层 840px 居中——与聊天列同列宽 -->
+    <!-- Input：外层铺满主区（无硬切线，上缘改渐隐），内层 840px 居中——与聊天列同列宽。
+         B·改：输入板保留线框（交互面），默认 2 行高、随内容长到 8 行封顶后框内滚动；
+         按钮收进板内右下角。 -->
     <div class="chat-input-area">
       <div class="chat-input-box">
-        <div class="input-wrapper">
-          <!-- 待发送图片预览 -->
-          <div v-if="pastedImages.length" class="image-preview-row">
-            <div v-for="(src, idx) in pastedImages" :key="idx" class="image-preview-item">
-              <img :src="src" :alt="`待发送图片${idx + 1}`" />
-              <button
-                class="image-preview-remove"
-                :aria-label="`移除图片${idx + 1}`"
-                @click="removeImage(idx)"
+        <div class="input-plate">
+          <div class="input-wrapper">
+            <!-- 待发送图片预览 -->
+            <div v-if="pastedImages.length" class="image-preview-row">
+              <div v-for="(src, idx) in pastedImages" :key="idx" class="image-preview-item">
+                <img :src="src" :alt="`待发送图片${idx + 1}`" />
+                <button
+                  class="image-preview-remove"
+                  :aria-label="`移除图片${idx + 1}`"
+                  @click="removeImage(idx)"
+                >
+                  ×
+                </button>
+              </div>
+            </div>
+
+            <textarea
+              ref="textareaRef"
+              v-model="input"
+              class="chat-input"
+              :placeholder="
+                store.activeSessionId
+                  ? '输入消息… @猫咪名 提及  /技能名 触发  （可直接粘贴图片）'
+                  : '请先选择会话'
+              "
+              :disabled="!store.activeSessionId"
+              rows="2"
+              @input="onInput"
+              @keydown="onKeydown"
+              @paste="onPaste"
+            ></textarea>
+
+            <div
+              v-if="mentionActive && !skillActive && mentionSuggestions.length > 0"
+              class="mention-dropdown"
+            >
+              <div
+                v-for="(agent, idx) in mentionSuggestions"
+                :key="agent.id"
+                class="mention-item"
+                :class="{ active: idx === mentionIndex }"
+                @mousedown.prevent="selectMention(idx)"
+                @mouseenter="mentionIndex = idx"
               >
-                ×
-              </button>
+                <span class="mention-avatar">{{ agent.avatar }}</span>
+                <span class="mention-name">{{ agent.name }}</span>
+                <span class="mention-hint">tab</span>
+              </div>
             </div>
-          </div>
-
-          <textarea
-            ref="textareaRef"
-            v-model="input"
-            class="chat-input"
-            :placeholder="
-              store.activeSessionId
-                ? '输入消息… @猫咪名 提及  /技能名 触发  （可直接粘贴图片）'
-                : '请先选择会话'
-            "
-            :disabled="!store.activeSessionId"
-            rows="2"
-            @input="onInput"
-            @keydown="onKeydown"
-            @paste="onPaste"
-          ></textarea>
-
-          <div
-            v-if="mentionActive && !skillActive && mentionSuggestions.length > 0"
-            class="mention-dropdown"
-          >
             <div
-              v-for="(agent, idx) in mentionSuggestions"
-              :key="agent.id"
-              class="mention-item"
-              :class="{ active: idx === mentionIndex }"
-              @mousedown.prevent="selectMention(idx)"
-              @mouseenter="mentionIndex = idx"
+              v-if="mentionActive && !skillActive && mentionSuggestions.length === 0"
+              class="mention-dropdown mention-empty"
             >
-              <span class="mention-avatar">{{ agent.avatar }}</span>
-              <span class="mention-name">{{ agent.name }}</span>
-              <span class="mention-hint">tab</span>
+              <span>未找到匹配的猫咪</span>
             </div>
-          </div>
-          <div
-            v-if="mentionActive && !skillActive && mentionSuggestions.length === 0"
-            class="mention-dropdown mention-empty"
-          >
-            <span>未找到匹配的猫咪</span>
+
+            <!-- / 技能补全下拉（数据源见 useSkillCommand；skill 本体仍由 CLI 原生消费） -->
+            <div
+              v-if="skillActive && skillSuggestions.length > 0"
+              class="mention-dropdown skill-dropdown"
+            >
+              <div
+                v-for="(skill, idx) in skillSuggestions"
+                :key="skill.name"
+                class="mention-item"
+                :class="{ active: idx === skillIndex }"
+                @mousedown.prevent="selectSkillItem(idx)"
+                @mouseenter="skillIndex = idx"
+              >
+                <span class="skill-name">/{{ skill.name }}</span>
+                <span class="skill-desc" :title="skill.description">{{ skill.description }}</span>
+                <span class="mention-hint">tab</span>
+              </div>
+            </div>
+            <div
+              v-else-if="skillActive && skillsLoaded"
+              class="mention-dropdown mention-empty skill-dropdown"
+            >
+              <span>无匹配技能（skill 由 CLI 原生触发，可继续输入）</span>
+            </div>
+            <!-- 清单不可用时的兜底提示——「端点没取到」≠「没这个词」，不冒充「无匹配」 -->
+            <div v-else-if="skillActive" class="skill-tip">
+              <span
+                >skill 由 CLI 原生触发：输入 /skill-name 或由 agent 自主调用，服务端不再注入</span
+              >
+            </div>
           </div>
 
-          <!-- / 技能补全下拉（数据源见 useSkillCommand；skill 本体仍由 CLI 原生消费） -->
-          <div
-            v-if="skillActive && skillSuggestions.length > 0"
-            class="mention-dropdown skill-dropdown"
-          >
-            <div
-              v-for="(skill, idx) in skillSuggestions"
-              :key="skill.name"
-              class="mention-item"
-              :class="{ active: idx === skillIndex }"
-              @mousedown.prevent="selectSkillItem(idx)"
-              @mouseenter="skillIndex = idx"
+          <!-- 板内底栏：图片入口与发送按钮收在右下角（输入板是唯一保留线框的交互面） -->
+          <div class="input-bar">
+            <button
+              class="btn-image"
+              :disabled="!store.activeSessionId || sending || pastedImages.length >= MAX_IMAGES"
+              aria-label="添加图片"
+              title="添加图片（或直接 Ctrl+V 粘贴，最多 4 张）"
+              @click="fileInputRef?.click()"
             >
-              <span class="skill-name">/{{ skill.name }}</span>
-              <span class="skill-desc" :title="skill.description">{{ skill.description }}</span>
-              <span class="mention-hint">tab</span>
-            </div>
-          </div>
-          <div
-            v-else-if="skillActive && skillsLoaded"
-            class="mention-dropdown mention-empty skill-dropdown"
-          >
-            <span>无匹配技能（skill 由 CLI 原生触发，可继续输入）</span>
-          </div>
-          <!-- 清单不可用时的兜底提示——「端点没取到」≠「没这个词」，不冒充「无匹配」 -->
-          <div v-else-if="skillActive" class="skill-tip">
-            <span>skill 由 CLI 原生触发：输入 /skill-name 或由 agent 自主调用，服务端不再注入</span>
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
+                <rect
+                  x="1.5"
+                  y="2.5"
+                  width="13"
+                  height="11"
+                  rx="1.5"
+                  stroke="currentColor"
+                  stroke-width="1.3"
+                />
+                <circle cx="5.5" cy="6" r="1.3" stroke="currentColor" stroke-width="1.2" />
+                <path
+                  d="M2.5 12.5l3.5-3.5 2.5 2.5 2-2 3 3"
+                  stroke="currentColor"
+                  stroke-width="1.2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </button>
+            <input
+              ref="fileInputRef"
+              type="file"
+              accept="image/*"
+              multiple
+              class="hidden-file-input"
+              @change="onFileSelect"
+            />
+
+            <span class="input-bar-spacer"></span>
+            <button
+              class="btn-send"
+              :disabled="
+                (!input.trim() && pastedImages.length === 0) || !store.activeSessionId || sending
+              "
+              aria-label="发送消息"
+              @click="handleSend"
+            >
+              {{ sending ? '…' : '发送' }}
+            </button>
           </div>
         </div>
-
-        <button
-          class="btn-image"
-          :disabled="!store.activeSessionId || sending || pastedImages.length >= MAX_IMAGES"
-          aria-label="添加图片"
-          title="添加图片（或直接 Ctrl+V 粘贴，最多 4 张）"
-          @click="fileInputRef?.click()"
-        >
-          <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-            <rect
-              x="1.5"
-              y="2.5"
-              width="13"
-              height="11"
-              rx="1.5"
-              stroke="currentColor"
-              stroke-width="1.3"
-            />
-            <circle cx="5.5" cy="6" r="1.3" stroke="currentColor" stroke-width="1.2" />
-            <path
-              d="M2.5 12.5l3.5-3.5 2.5 2.5 2-2 3 3"
-              stroke="currentColor"
-              stroke-width="1.2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-        </button>
-        <input
-          ref="fileInputRef"
-          type="file"
-          accept="image/*"
-          multiple
-          class="hidden-file-input"
-          @change="onFileSelect"
-        />
-
-        <button
-          class="btn-send"
-          :disabled="
-            (!input.trim() && pastedImages.length === 0) || !store.activeSessionId || sending
-          "
-          aria-label="发送消息"
-          @click="handleSend"
-        >
-          {{ sending ? '…' : '发送' }}
-        </button>
       </div>
     </div>
 
@@ -1914,16 +2112,34 @@ const messageViews = computed<MessageView[]>(() => {
 </template>
 
 <style scoped>
+/* ─── 单删撤销 toast 已上移 App 根级（T4：v-show 隐藏时也可见，避免 5 秒窗口静默过期）── */
+
 .chat-panel {
   display: flex;
   flex-direction: column;
   height: 100%;
+  /* B·改 的两档中性面（组件内语义名，浅/深各一套值）。
+     线 token 不在此自持——统一吃 index.html 的 --line-partition / --line-interactive /
+     --line-interactive-strong（全局唯一真相源，避免同一 alpha 多套名字并存）。 */
+  --ui-tint-1: rgba(60, 48, 40, 0.035);
+  --ui-tint-2: rgba(60, 48, 40, 0.055);
+  --ui-accent-wash: rgba(200, 144, 96, 0.05);
+  --ui-accent-wash-open: rgba(200, 144, 96, 0.08);
+  --ui-shadow-card: 0 1px 2px rgba(60, 48, 40, 0.05);
+}
+
+[data-theme='dark'] .chat-panel {
+  --ui-tint-1: rgba(230, 221, 208, 0.045);
+  --ui-tint-2: rgba(230, 221, 208, 0.07);
+  --ui-accent-wash: rgba(212, 165, 116, 0.07);
+  --ui-accent-wash-open: rgba(212, 165, 116, 0.1);
+  --ui-shadow-card: 0 1px 2px rgba(0, 0, 0, 0.35);
 }
 
 /* ─── Header ────────────────────────────── */
 
-/* 主区顶栏：48px 定高 + 下边框——与会话栏头行、右栏「成员 · N」同一水平线。
-   旧值（padding 16px 20px + 两端对齐的 actions 区）随「清空」按钮移除一并收敛。 */
+/* 主区顶栏：48px 定高——与会话栏头行、右栏「成员 · N」同一水平线。
+   B·改：去下边框，底色与主区同色（结构靠底色分层，不靠线）。 */
 .chat-header {
   display: flex;
   align-items: center;
@@ -1931,8 +2147,8 @@ const messageViews = computed<MessageView[]>(() => {
   height: 48px;
   flex: none;
   padding: 0 16px;
-  border-bottom: 1px solid var(--border-subtle);
-  background: var(--bg-base);
+  border-bottom: none;
+  background: var(--bg-paper);
   white-space: nowrap;
 }
 
@@ -2204,7 +2420,7 @@ const messageViews = computed<MessageView[]>(() => {
 /* ─── Context Warning Banner（80% 告警）────── */
 
 /* 横幅 sticky 贴顶：相对 .chat-messages-wrapper 滚动容器粘住——不滚动时仍在消息流最顶，
-   滚动后贴顶始终可见（position: sticky 对 flex item 生效）。背景补实底（半透明黄 + bg-deep），
+   滚动后贴顶始终可见（position: sticky 对 flex item 生效）。背景补实底（半透明黄 + 主区底色 bg-paper），
    防止滚动经过的消息文字从横幅下方透出；z-index 保证覆盖层序 */
 .context-warning-banner {
   position: sticky;
@@ -2217,7 +2433,7 @@ const messageViews = computed<MessageView[]>(() => {
   padding: 8px 14px;
   margin-bottom: 8px;
   border-radius: var(--radius-md);
-  background: linear-gradient(rgba(224, 158, 70, 0.12), rgba(224, 158, 70, 0.12)), var(--bg-deep);
+  background: linear-gradient(rgba(224, 158, 70, 0.12), rgba(224, 158, 70, 0.12)), var(--bg-paper);
   border: 1px solid rgba(224, 158, 70, 0.35);
   color: var(--accent-yellow);
   font-size: 12px;
@@ -2241,7 +2457,7 @@ const messageViews = computed<MessageView[]>(() => {
   padding: 8px 14px;
   margin-bottom: 8px;
   border-radius: var(--radius-md);
-  background: linear-gradient(rgba(224, 90, 70, 0.14), rgba(224, 90, 70, 0.14)), var(--bg-deep);
+  background: linear-gradient(rgba(224, 90, 70, 0.14), rgba(224, 90, 70, 0.14)), var(--bg-paper);
   border: 1px solid rgba(224, 90, 70, 0.4);
   color: var(--accent-red);
   font-size: 12px;
@@ -2267,18 +2483,25 @@ const messageViews = computed<MessageView[]>(() => {
 
 /* ─── Date Separator ────────────────────── */
 
+/* 日期分隔（T6 起**不吸顶**）：留在消息流里随滚动移出视口。
+   不在本元素上做 sticky——同一滚动容器内多个日期头都 sticky 会在顶部叠成一摞
+   （后面的盖住前面的，只露出半行文字），且滚到旧消息时顶部仍显示最新日期，语义错误。
+   将来若要做吸顶，必须按日期分段包裹、每段独立 sticky 容器，不在本单做。
+   pointer-events:none 让滚到下面的气泡操作按钮仍可点（本元素无任何交互）。 */
 .date-separator {
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: center;
   padding: 12px 0 4px;
+  background: var(--bg-paper);
 }
 
 .date-separator span {
   font-size: 11px;
   color: var(--text-muted);
   opacity: 0.65;
-  background: var(--bg-deep);
+  background: var(--bg-paper);
   padding: 2px 16px;
   border-radius: 10px;
 }
@@ -2289,6 +2512,37 @@ const messageViews = computed<MessageView[]>(() => {
 
 .date-sep-system span {
   background: transparent;
+}
+
+/* ─── 懒加载状态条（更早历史）──────────── */
+/* 居中细条，不占消息流视觉层级：加载中给「还在拉」的反馈，封口时给「真的到开头了」的终点感。 */
+.older-status {
+  align-self: center;
+  flex-shrink: 0;
+  padding: 4px 12px;
+  margin-bottom: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+  border-radius: 10px;
+  background: var(--bg-hover);
+}
+
+.older-status-done {
+  background: transparent;
+  opacity: 0.6;
+}
+
+/* 失败可重试：沿用细条形态，但换成可点击的红色系——静默失败会让用户以为「到底了」 */
+.older-status-error {
+  border: none;
+  font: inherit;
+  font-size: 11px;
+  color: var(--accent-red);
+  cursor: pointer;
+}
+
+.older-status-error:hover {
+  text-decoration: underline;
 }
 
 /* ─── 回退分隔线（T1）───────────────────── */
@@ -2444,48 +2698,91 @@ const messageViews = computed<MessageView[]>(() => {
 
 /* ─── Input Area ────────────────────────── */
 
-/* 外层：铺满主区宽度，边框与底色通栏（改版前 max-width 直接落在此层，
-   边框只画到 800px，主区两侧露出断口） */
+/* 外层：铺满主区宽度。B·改：删 1px 硬切线，改上缘渐隐（不留分割线）。 */
 .chat-input-area {
   flex: none;
   width: 100%;
-  border-top: 1px solid var(--border-subtle);
-  background: var(--bg-deep);
+  border-top: none;
+  background: linear-gradient(to top, var(--bg-paper) 70%, transparent);
+  padding-top: 16px;
 }
 
-/* 内层：840px 居中，与 `.chat-messages-inner` 同宽同 padding——输入框与聊天列左缘对齐 */
+/* 内层：840px 居中，与 `.chat-messages-inner` 同宽同 padding——输入板与聊天列左缘对齐 */
 .chat-input-box {
   display: flex;
-  gap: 10px;
-  padding: 14px 24px;
+  padding: 0 24px 18px;
   max-width: 840px;
   margin: 0 auto;
   width: 100%;
 }
 
-.input-wrapper {
+/* 输入板：**唯一保留线框的交互面**（alpha 0.16 静置 / 0.24 hover / 聚焦暖色环）。
+   默认 2 行高（min-height 104px），随内容长高（textarea 由 autoGrow 撑开）。 */
+.input-plate {
   flex: 1;
-  position: relative;
-}
-
-.chat-input {
-  width: 100%;
-  padding: 10px 14px;
-  border: 1px solid var(--border-default);
-  border-radius: var(--radius-lg);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 104px;
+  padding: 13px 14px 10px;
   background: var(--bg-surface);
-  color: var(--text-primary);
-  font-family: inherit;
-  line-height: 1.5;
-  resize: none;
-  outline: none;
+  border: 1px solid var(--line-interactive);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--ui-shadow-card);
   transition:
     border-color var(--ease-out),
     box-shadow var(--ease-out);
 }
 
-.chat-input:hover:not(:disabled) {
-  border-color: var(--border-focus);
+.input-plate:hover {
+  border-color: var(--line-interactive-strong);
+}
+
+.input-plate:focus-within {
+  border-color: rgba(180, 130, 80, 0.65);
+  box-shadow: 0 0 0 3px rgba(180, 130, 80, 0.1);
+}
+
+[data-theme='dark'] .input-plate:focus-within {
+  border-color: rgba(212, 165, 116, 0.65);
+  box-shadow: 0 0 0 3px rgba(212, 165, 116, 0.12);
+}
+
+/* 包裹层高度由 textarea 的行高驱动（flex:none——若让它 flex:1 伸展，自动长高时
+   flex-basis:0 会压过 inline height，8 行也撑不开输入板）。 */
+.input-wrapper {
+  flex: none;
+  position: relative;
+}
+
+/* textarea 自身无边框/底色——线框归输入板（一整个可输入面，不是两个同心矩形）。
+   `height: auto` + min-height 2 行；上限 8 行（172px）后框内滚动（overflow-y: auto）。
+   autoGrow 写 inline height 后由它驱动板高，钳制读的就是这里的 max-height。 */
+.chat-input {
+  display: block;
+  width: 100%;
+  height: auto;
+  min-height: 44px;
+  max-height: 172px;
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 13px;
+  line-height: 1.65;
+  resize: none;
+  outline: none;
+  overflow-y: auto;
+}
+
+/* 标准滚动条属性只给 Firefox：Chromium 121+ 一旦接受 scrollbar-width 就会忽略
+   ::-webkit-scrollbar-*，箭头按钮重新出现。selector() 判定见 index.html 同名块。 */
+@supports not (selector(::-webkit-scrollbar)) {
+  .chat-input {
+    scrollbar-width: thin;
+  }
 }
 
 .chat-input:disabled {
@@ -2495,6 +2792,20 @@ const messageViews = computed<MessageView[]>(() => {
 
 .chat-input::placeholder {
   color: var(--text-muted-frozen);
+}
+
+/* 板内底栏：图片入口与发送按钮落在右下角 */
+.input-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  /* 板高有余量时把底栏压到右下角（发送按钮落点） */
+  margin-top: auto;
+}
+
+.input-bar-spacer {
+  flex: 1;
 }
 
 /* ─── Image Attachments ──────────────────── */
@@ -2624,24 +2935,23 @@ const messageViews = computed<MessageView[]>(() => {
 
 .btn-image {
   flex-shrink: 0;
-  width: 36px;
+  width: 28px;
+  height: 28px;
   border: none;
-  border-radius: var(--radius-md);
-  background: var(--bg-surface);
+  border-radius: var(--radius-sm);
+  background: transparent;
   color: var(--text-muted);
   cursor: pointer;
   display: flex;
   align-items: center;
   justify-content: center;
-  align-self: flex-end;
-  padding: 8px 0;
+  padding: 0;
   transition: all var(--ease-out);
 }
 
 .btn-image:hover:not(:disabled) {
   color: var(--accent-text);
-  border-color: var(--accent-text);
-  box-shadow: var(--shadow-sm);
+  background: var(--ui-tint-1);
 }
 
 .btn-image:disabled {
@@ -3156,6 +3466,7 @@ const messageViews = computed<MessageView[]>(() => {
   top: 1px;
   width: 4px;
   height: 8px;
+  /* 勾选符号用最深底做镂空——是前景色，不是「与主区同色」的面，保持 --bg-deep */
   border: solid var(--bg-deep);
   border-width: 0 1.5px 1.5px 0;
   transform: rotate(45deg);
@@ -3414,18 +3725,20 @@ const messageViews = computed<MessageView[]>(() => {
   margin-left: 4px;
 }
 
+/* 气泡（B·改）：去边框——agent 白底 + 极轻阴影，user 暖底。
+   层级靠底色与留白承担，不再描边。 */
 .chat-panel .msg-bubble {
   padding: 10px 14px;
   border-radius: var(--radius-lg);
   background: var(--bg-surface);
-  border: 1px solid var(--border-subtle);
-  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  border: none;
+  box-shadow: var(--ui-shadow-card);
   position: relative;
 }
 
 .chat-panel .message.user .msg-bubble {
   background: var(--accent-msg-bg);
-  border-color: var(--accent-msg-border);
+  border: none;
   border-top-right-radius: 4px;
 }
 
@@ -3773,6 +4086,7 @@ const messageViews = computed<MessageView[]>(() => {
   padding: 0 7px;
   border: 1px solid var(--border-default);
   border-radius: 99px;
+  /* 徽章比气泡再深一档（内嵌感），不属于「与主区同色」的面，保持 --bg-deep */
   background: var(--bg-deep);
   color: var(--text-secondary);
   font-family: var(--font-mono);
@@ -3925,8 +4239,15 @@ const messageViews = computed<MessageView[]>(() => {
 }
 
 /* ─── Streaming Message ──────────────────── */
+/* 流式 / 占位气泡：保留虚线边框——它不是结构分割线，是「这轮还没落定」的状态视觉语言
+   （B·改去掉的是静态气泡的边框；虚线是运行态标识，两者不同语义层级）。 */
 .chat-panel .message.streaming .msg-bubble {
-  border-style: dashed;
+  border: 1px dashed rgba(180, 130, 80, 0.28);
+  box-shadow: none;
+}
+
+[data-theme='dark'] .chat-panel .message.streaming .msg-bubble {
+  border-color: rgba(212, 165, 116, 0.32);
 }
 
 /* 占位气泡正文：思考动点（与流式思考折叠块 header 同款动点组件）。
@@ -3938,11 +4259,13 @@ const messageViews = computed<MessageView[]>(() => {
 }
 
 /* ─── Thinking Block (collapsible) ────────── */
+/* 思考过程块（B·改）：外描边降到极淡一条（分区线档 0.08；可折叠性由 summary/chevron 承担），
+   底改同色系淡底。 */
 .chat-panel .thinking-block {
   margin: 6px 0;
-  border: 1px solid rgba(180, 160, 140, 0.3);
+  border: 1px solid var(--line-partition);
   border-radius: var(--radius-sm);
-  background: rgba(180, 160, 140, 0.06);
+  background: var(--ui-accent-wash);
   overflow: hidden;
   transition:
     border-color var(--ease-out),
@@ -3951,8 +4274,8 @@ const messageViews = computed<MessageView[]>(() => {
 
 .chat-panel .thinking-block[open],
 .chat-panel .thinking-block.open {
-  border-color: rgba(180, 160, 140, 0.45);
-  background: rgba(180, 160, 140, 0.1);
+  border-color: var(--line-interactive);
+  background: var(--ui-accent-wash-open);
 }
 
 .chat-panel .thinking-summary {
@@ -3975,7 +4298,7 @@ const messageViews = computed<MessageView[]>(() => {
 }
 
 .chat-panel .thinking-summary:hover {
-  background: rgba(180, 160, 140, 0.1);
+  background: var(--ui-tint-2);
   color: var(--text-secondary);
 }
 
@@ -4045,7 +4368,7 @@ const messageViews = computed<MessageView[]>(() => {
   font-size: 13px;
   line-height: 1.6;
   color: var(--text-secondary);
-  border-top: 1px solid rgba(180, 160, 140, 0.18);
+  border-top: 1px solid var(--line-partition);
 }
 
 /* 修复列表序号被 overflow:hidden 裁剪的问题（历史 thinking-content + 流式 fold-thinking
@@ -4075,9 +4398,10 @@ const messageViews = computed<MessageView[]>(() => {
 .chat-panel .stream-fold-body {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  /* 工具行之间靠 4px 间隙分开，不靠线（B·改） */
+  gap: 4px;
   padding: 2px 10px 10px;
-  border-top: 1px solid rgba(180, 160, 140, 0.18);
+  border-top: 1px solid var(--line-partition);
   /* 横向兜底，不是主修：overflow-y 一旦不是 visible，未声明的 overflow-x 会被强制计算成
      auto —— 本容器天生就能出横条，有 1px 溢出就冒。主修是让代码块自己滚、行内 code 折行
      （见上方三组规则）。本行只是不让任何漏网内容把横条顶出来，不是「新增内容源免修」的
@@ -4103,7 +4427,8 @@ const messageViews = computed<MessageView[]>(() => {
 .chat-panel .stream-fold-inner {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  /* B·改：条目间 4px（工具行靠色块边界分开，不靠线）——与 base 同值 */
+  gap: 4px;
 }
 
 .chat-panel .stream-fold-inner > * {
@@ -4147,7 +4472,7 @@ const messageViews = computed<MessageView[]>(() => {
   flex-direction: column;
   gap: 4px;
   padding: 8px 12px 10px;
-  border-top: 1px solid rgba(180, 160, 140, 0.18);
+  border-top: 1px solid var(--line-partition);
 }
 
 /* 消息气泡内渲染的图片 */

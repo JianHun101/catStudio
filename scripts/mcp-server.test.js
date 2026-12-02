@@ -193,6 +193,13 @@ describe('validateQueryDbParams (query_db)', () => {
     expect([...tool.inputSchema.properties.table.enum].sort()).toEqual([...QUERY_DB_TABLES].sort())
   })
 
+  it('query_db 描述含 messages 可见性语义（B-1：回读/查表同一隔离边界）', () => {
+    const tool = MCP_TOOLS.find((t) => t.name === QUERY_DB_TOOL_NAME)
+    expect(tool?.description).toContain('messages 表返回本猫可见消息')
+    expect(tool?.description).toContain('限当前会话')
+    expect(tool?.description).toContain('传其他 session_id')
+  })
+
   it('表名非白名单（sqlite_master/不存在表/非字符串/缺省）→ 错误文本', () => {
     for (const bad of ['sqlite_master', 'users', 123, undefined]) {
       const r = validateQueryDbParams({ table: bad })
@@ -524,6 +531,18 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
     expect(ls?.inputSchema).toEqual({ type: 'object', properties: {} })
   })
 
+  it('query_session_messages 描述含「折叠区间回查」语义（A-2：摘要块出现时引导翻原文）', () => {
+    const tool = MCP_TOOLS.find((t) => t.name === QUERY_SESSION_MESSAGES_TOOL_NAME)
+    expect(tool?.description).toContain('回查被折叠区间的原文')
+    // P3-2：断言折叠语义**完整句**——旧的 `toContain('before')` 是空断言
+    //（描述里 limit/翻页本来就有 before，删掉折叠句也照样绿）
+    expect(tool?.description).toContain(
+      '出现 [历史摘要（压缩）] 块时，用它回查被折叠区间的原文；before 游标可翻到任意更早消息'
+    )
+    // 回读返回已按上下文过滤——描述须让模型知道看不到的是隔离而非缺数据
+    expect(tool?.description).toContain('本猫上下文可见')
+  })
+
   it('工具 2 护栏①：瘦身后六把既有工具 JSON.stringify 合计 ≤ 3400（防回卷）', () => {
     // 目标集 = 六把既有工具（list_session_members 是工具 1 新增、独立小体量）；
     // 派活单验收「六把合计 ≤ 3400」字面落地。放 vitest 不放 hook（hooks 根修同思路）。
@@ -569,7 +588,8 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
         properties: {
           table: {
             type: 'string',
-            enum: ['messages', 'execution_logs', 'sessions', 'agents', 'knowledge'],
+            // 票 A：`server_boots` 进白名单 ⇒ 冻结基线同步（快照跟随真实载荷，不是放宽断言）
+            enum: ['messages', 'execution_logs', 'sessions', 'agents', 'knowledge', 'server_boots'],
           },
           conditions: {
             type: 'array',
@@ -722,6 +742,15 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
     for (const re of ROUTING_PATTERNS) expect(text).not.toMatch(re)
   })
 
+  it('13 份白名单技能正文零路由（A5：ROUTING_PATTERNS 全量扫，含 frontmatter）', () => {
+    for (const name of SKILL_WHITELIST) {
+      const text = readSkillDoc(name)
+      for (const re of ROUTING_PATTERNS) {
+        expect(re.test(text), `${name} 命中路由黑名单 ${re}`).not.toBe(true)
+      }
+    }
+  })
+
   // F1 实证：路由行曾藏在技能**引用的 ref** 里（ADR §5 合并时漏剥末行），当前恰好没被踩到。
   // 本断言把零路由守卫从 SKILL.md 扩到它引用的共享 ref——同一形状的洞不再只靠运气。
   //
@@ -847,6 +876,16 @@ describe('技能读盘契约（readSkill / getSkillsRoot / findRepoRoot / listSk
     expect(r.ok).toBe(true)
     for (const name of SKILL_WHITELIST) {
       expect(r.text).toContain(name)
+    }
+  })
+
+  it('listSkills 每条为 `- <name>: <是什么>｜何时：...｜触发：...`（A4 双消费者同源）', () => {
+    const r = listSkills()
+    expect(r.ok).toBe(true)
+    const lines = r.text.split('\n').filter((line) => line.startsWith('- '))
+    expect(lines).toHaveLength(SKILL_WHITELIST.length)
+    for (const line of lines) {
+      expect(line).toMatch(/^- [a-z-]+: .+｜何时：.+｜触发：.+$/)
     }
   })
 })

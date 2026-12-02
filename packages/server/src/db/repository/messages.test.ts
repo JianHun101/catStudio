@@ -9,7 +9,7 @@
  *   - 存量 NULL 行兼容
  *   - fire-and-forget（写入失败不抛）
  */
-import { describe, it, expect, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import Database from 'better-sqlite3'
 import { createTestDb } from '../../test-helpers.js'
 import { setDb, resetDb, getDb, initDb } from '../index.js'
@@ -464,6 +464,100 @@ describe('messages repo — getSessionMessagesRange（方案 3 A 读层地基）
   })
 })
 
+describe('messages repo — getMessagesWithAgentNamePage（摘要输入分页串读）', () => {
+  let db: Database.Database
+
+  beforeEach(() => {
+    db = createTestDb()
+    setDb(db)
+    initRepository(db)
+    db.prepare("INSERT INTO sessions (id, title) VALUES ('s1', 'test')").run()
+    db.prepare(
+      `INSERT INTO agents (id, name, system_prompt, llm_api_key) VALUES ('agent-a', '猫A', 'p', 'sk-test')`
+    ).run()
+  })
+
+  afterEach(() => {
+    resetDb()
+  })
+
+  const insertMsg = (row: {
+    id: string
+    role?: string
+    agentId?: string | null
+    content: string
+    createdAt: string
+  }) => {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, agent_id, role, content, mentions, created_at)
+       VALUES (?, 's1', ?, ?, ?, '[]', ?)`
+    ).run(row.id, row.agentId ?? null, row.role ?? 'user', row.content, row.createdAt)
+  }
+
+  it('时间正序 + 带 agent_name + system 排除', () => {
+    insertMsg({ id: 'm1', content: 'old', createdAt: '2026-09-01T10:00:00.000Z' })
+    insertMsg({
+      id: 'm2',
+      agentId: 'agent-a',
+      role: 'agent',
+      content: 'mid',
+      createdAt: '2026-09-01T12:00:00.000Z',
+    })
+    insertMsg({
+      id: 'm-sys',
+      role: 'system',
+      content: 'sys',
+      createdAt: '2026-09-01T13:00:00.000Z',
+    })
+
+    const rows = messagesRepo.getMessagesWithAgentNamePage('s1', null)
+    expect(rows.map((r) => r.id)).toEqual(['m1', 'm2'])
+    expect(rows[1].agent_name).toBe('猫A')
+  })
+
+  it('游标串读：按页取完全量，不重叠不遗漏（含同 created_at 的 id tie-break）', () => {
+    for (let i = 1; i <= 5; i++) {
+      insertMsg({
+        id: `m${i}`,
+        content: `c${i}`,
+        createdAt: '2026-09-01T10:00:00.000Z', // 全部同秒 → 只能靠 id 定序
+      })
+    }
+
+    const all: string[] = []
+    let after: { createdAt: string; id: string } | null = null
+    for (;;) {
+      const page = messagesRepo.getMessagesWithAgentNamePage('s1', after, 2)
+      all.push(...page.map((r) => r.id))
+      if (page.length < 2) break
+      const last = page[page.length - 1]
+      after = { createdAt: last.created_at, id: last.id }
+    }
+
+    expect(all).toEqual(['m1', 'm2', 'm3', 'm4', 'm5'])
+    expect(new Set(all).size).toBe(all.length)
+  })
+
+  it('after 排他（边界消息本身不重复读）', () => {
+    insertMsg({ id: 'm1', content: 'a', createdAt: '2026-09-01T10:00:00.000Z' })
+    insertMsg({ id: 'm2', content: 'b', createdAt: '2026-09-01T11:00:00.000Z' })
+    insertMsg({ id: 'm3', content: 'c', createdAt: '2026-09-01T12:00:00.000Z' })
+
+    const rows = messagesRepo.getMessagesWithAgentNamePage('s1', {
+      createdAt: '2026-09-01T11:00:00.000Z',
+      id: 'm2',
+    })
+    expect(rows.map((r) => r.id)).toEqual(['m3'])
+  })
+
+  it('limit 越界防御性钳制（0/超大 → 1/1000，不抛）', () => {
+    insertMsg({ id: 'm1', content: 'x', createdAt: '2026-09-01T10:00:00.000Z' })
+    expect(() => messagesRepo.getMessagesWithAgentNamePage('s1', null, 5000)).not.toThrow()
+    expect(messagesRepo.getMessagesWithAgentNamePage('s1', null, 5000).length).toBe(1)
+    expect(messagesRepo.getMessagesWithAgentNamePage('s1', null, 0).length).toBe(1)
+  })
+})
+
 describe('messages repo — 时间口径（票 5，spec §4.2 ⑤-a/⑤-c）', () => {
   let db: Database.Database
 
@@ -557,5 +651,270 @@ describe('messages repo — 时间口径（票 5，spec §4.2 ⑤-a/⑤-c）', (
     expect(
       messagesRepo.getSessionMessagesRange('s1', { to: '2026-09-01T12:00:00Z' }).map((r) => r.id)
     ).toEqual(['m-ms'])
+  })
+})
+
+// ─── 前端首屏历史：取**最新**一页（票 C-1 懒加载接线的服务端半边）────────────
+// 旧实现是 `ORDER BY created_at ASC LIMIT ?`——语义是「取最早 200 条」，长会话里
+// 用户刷新后看到的反而是**最旧**的 200 条、最新消息一条都不在，与「向上翻看更早」相反。
+describe('getSessionHistory — 首屏取最新一页', () => {
+  let db: Database.Database
+
+  beforeEach(() => {
+    db = createTestDb()
+    setDb(db)
+    initRepository(db)
+    db.prepare("INSERT INTO sessions (id, title) VALUES ('s1', 'test')").run()
+  })
+
+  afterEach(() => {
+    resetDb()
+  })
+
+  /** 造 n 条消息，created_at 严格递增（毫秒即序号，定序可判）；返回 id 升序数组 */
+  function seed(n: number): string[] {
+    const ins = db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES (?, 's1', 'user', ?, '[]', ?)`
+    )
+    const ids: string[] = []
+    for (let i = 1; i <= n; i++) {
+      const id = `m-${String(i).padStart(4, '0')}`
+      // 第 i 条的毫秒位 = i（n ≤ 250，不会溢出秒位）
+      ins.run(id, `msg-${i}`, new Date(Date.UTC(2026, 0, 1, 0, 0, 0, i)).toISOString())
+      ids.push(id)
+    }
+    return ids
+  }
+
+  it('A｜250 条会话返回最新 200 条：含第 250、不含第 1，且顺序 ASC', () => {
+    const ids = seed(250)
+
+    const rows = messagesRepo.getSessionHistory('s1')
+
+    expect(rows).toHaveLength(200)
+    // 最新一条在场、最早一条不在——「刷新先看到最新」
+    expect(rows.map((r) => r.id)).toContain(ids[249])
+    expect(rows.map((r) => r.id)).not.toContain(ids[0])
+    // 窗口是末尾 200 条，且返回前已反转为 ASC（渲染序：旧 → 新）
+    expect(rows.map((r) => r.id)).toEqual(ids.slice(50))
+    expect(rows[0].id).toBe(ids[50])
+    expect(rows[199].id).toBe(ids[249])
+  })
+
+  it('limit 显式传入时同样取最新 N 条（签名与返回类型不变）', () => {
+    const ids = seed(10)
+
+    expect(messagesRepo.getSessionHistory('s1', 3).map((r) => r.id)).toEqual(ids.slice(7))
+  })
+
+  it('不足一页时原样全量返回（顺序 ASC）', () => {
+    const ids = seed(5)
+
+    expect(messagesRepo.getSessionHistory('s1').map((r) => r.id)).toEqual(ids)
+  })
+
+  it('同 created_at：按 id DESC 取窗口再反转 ASC（显式 tie-break 由源码断言钉住）', () => {
+    const at = new Date(Date.UTC(2026, 0, 2, 0, 0, 0)).toISOString()
+    const ins = db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES (?, 's1', 'user', ?, '[]', ?)`
+    )
+    // 插入序（rowid 序）= c,a,b，故意与 id 字典序不同：没有显式 tie-break 时
+    // 同 created_at 的行会退回扫描序，窗口就可能取错。
+    for (const id of ['m-c', 'm-a', 'm-b']) ins.run(id, `msg-${id}`, at)
+
+    // 全量：DESC 窗口 → c,b,a，反转后 ASC = a,b,c（不是插入序 c,a,b）
+    expect(messagesRepo.getSessionHistory('s1').map((r) => r.id)).toEqual(['m-a', 'm-b', 'm-c'])
+    // 窗口 limit=2：DESC 取 c,b → 反转 = b,c（不是 a,b）
+    expect(messagesRepo.getSessionHistory('s1', 2).map((r) => r.id)).toEqual(['m-b', 'm-c'])
+
+    // 行为面之外再钉源码：真实 schema 的 idx_messages_session 第三列就是 id
+    // （session_id, created_at, id），索引扫描在 DESC 下天然给出 id DESC——**删掉 SQL 里的
+    // `, id DESC` 行级结果不变**，上两条断言打不红变异。故 tie-break 的判别面只能是这条
+    // 源码断言（删掉即红），不能假装行级用例覆盖了它。
+    expect(messagesRepo.getSessionHistory.toString()).toContain('ORDER BY created_at DESC, id DESC')
+  })
+})
+
+// ─── T6：批量取每会话最后一条对话消息时间（user/agent；系统通告不计入）──────
+describe('getLastMessageAtBySessionIds — 一次 GROUP BY 取全量', () => {
+  let db: Database.Database
+
+  beforeEach(() => {
+    db = createTestDb()
+    setDb(db)
+    initRepository(db)
+    const ins = db.prepare('INSERT INTO sessions (id, title) VALUES (?, ?)')
+    for (const id of ['s1', 's2', 's3']) ins.run(id, `会话-${id}`)
+    const insMsg = db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES (?, ?, 'user', 'x', '[]', ?)`
+    )
+    // s1 三条（乱序插入，MAX 取后两条里最大的 10:00）；s2 一条；s3 无消息
+    insMsg.run('m1', 's1', '2026-02-01T09:00:00.000Z')
+    insMsg.run('m2', 's1', '2026-02-01T10:00:00.000Z')
+    insMsg.run('m3', 's1', '2026-02-01T08:00:00.000Z')
+    insMsg.run('m4', 's2', '2026-01-05T00:00:00.000Z')
+  })
+
+  afterEach(() => {
+    resetDb()
+  })
+
+  it('每会话取 MAX(created_at)；无消息的会话不在 Map 里', () => {
+    const map = messagesRepo.getLastMessageAtBySessionIds(['s1', 's2', 's3'])
+
+    expect(map.get('s1')).toBe('2026-02-01T10:00:00.000Z')
+    expect(map.get('s2')).toBe('2026-01-05T00:00:00.000Z')
+    expect(map.has('s3')).toBe(false)
+  })
+
+  it('空入参零查询（返回空 Map，不拼出 `IN ()` 语法错误）', () => {
+    expect(messagesRepo.getLastMessageAtBySessionIds([]).size).toBe(0)
+  })
+
+  it('跨会话互不串：只查给定 id，未请求的会话不出现', () => {
+    const map = messagesRepo.getLastMessageAtBySessionIds(['s2'])
+
+    expect([...map.keys()]).toEqual(['s2'])
+  })
+
+  it('秒级老行归一到 ISO 毫秒（wire 面只有一种形态）', () => {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES ('m-old', 's3', 'user', 'x', '[]', '2026-03-01 12:00:00')`
+    ).run()
+
+    expect(messagesRepo.getLastMessageAtBySessionIds(['s3']).get('s3')).toBe(
+      '2026-03-01T12:00:00.000Z'
+    )
+  })
+
+  it('系统通告不推进：agent 10-16 + system 11-05 → 仍取 10-16', () => {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES ('m-agent', 's2', 'agent', 'x', '[]', '2026-10-16T02:08:33.094Z')`
+    ).run()
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES ('m-sys', 's2', 'system', '评估告警', '[]', '2026-11-05T04:10:58.135Z')`
+    ).run()
+
+    expect(messagesRepo.getLastMessageAtBySessionIds(['s2']).get('s2')).toBe(
+      '2026-10-16T02:08:33.094Z'
+    )
+  })
+
+  it('只有系统通告的会话不在 Map 里（不显示时间，而不是显示通告时间）', () => {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, content, mentions, created_at)
+       VALUES ('m-only-sys', 's3', 'system', '评估告警', '[]', '2026-11-05T04:10:58.135Z')`
+    ).run()
+
+    expect(messagesRepo.getLastMessageAtBySessionIds(['s3']).has('s3')).toBe(false)
+  })
+
+  it('SQL 只发一条 GROUP BY（没有逐会话循环查的形态），且排除 system', () => {
+    const sql = messagesRepo.getLastMessageAtBySessionIds.toString()
+
+    expect(sql).toContain('GROUP BY session_id')
+    expect(sql).toContain('MAX(created_at)')
+    expect(sql).toContain("role <> 'system'")
+  })
+
+  it('三个会话仍只 prepare 一次（N 个会话不是 N 次查询）', () => {
+    const spy = vi.spyOn(db, 'prepare')
+
+    messagesRepo.getLastMessageAtBySessionIds(['s1', 's2', 's3'])
+
+    expect(spy).toHaveBeenCalledTimes(1)
+    spy.mockRestore()
+  })
+})
+
+// ─── 票 B 契约 B：唤醒自检锚点 ─────────────────────────────
+describe('messages repo — getLastAgentMessageAt（票 B 锚点）', () => {
+  let db: Database.Database
+
+  beforeEach(() => {
+    db = createTestDb()
+    setDb(db)
+    initRepository(db)
+    db.prepare("INSERT INTO sessions (id, title) VALUES ('s1', 'test')").run()
+    db.prepare("INSERT INTO sessions (id, title) VALUES ('s2', 'test2')").run()
+    const insAgent = db.prepare(
+      `INSERT INTO agents (id, name, system_prompt, llm_api_key) VALUES (?, ?, 'p', 'sk-test')`
+    )
+    for (const id of ['agent-1', 'agent-a', 'agent-b']) insAgent.run(id, `猫-${id}`)
+  })
+
+  afterEach(() => {
+    resetDb()
+  })
+
+  function insMsg(
+    id: string,
+    sessionId: string,
+    role: 'user' | 'agent' | 'system',
+    agentId: string | null,
+    createdAt: string
+  ): void {
+    db.prepare(
+      `INSERT INTO messages (id, session_id, role, agent_id, content, mentions, created_at)
+       VALUES (?, ?, ?, ?, 'x', '[]', ?)`
+    ).run(id, sessionId, role, agentId, createdAt)
+  }
+
+  it('本猫多条 + 他猫 + 用户混合：只取本猫最近一条，不返回他猫时间', () => {
+    insMsg('m1', 's1', 'agent', 'agent-1', '2026-11-15T10:00:00.000Z')
+    insMsg('m2', 's1', 'user', null, '2026-11-15T11:00:00.000Z')
+    insMsg('m3', 's1', 'agent', 'agent-a', '2026-11-15T12:00:00.000Z')
+    insMsg('m4', 's1', 'agent', 'agent-1', '2026-11-15T13:00:00.000Z')
+    insMsg('m5', 's1', 'agent', 'agent-1', '2026-11-15T09:00:00.000Z')
+
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-1')).toBe('2026-11-15T13:00:00.000Z')
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-a')).toBe('2026-11-15T12:00:00.000Z')
+  })
+
+  it('本会话没有本猫回复 → null（用户消息不冒充锚点）', () => {
+    insMsg('m1', 's1', 'user', null, '2026-11-15T10:00:00.000Z')
+    insMsg('m2', 's1', 'agent', 'agent-a', '2026-11-15T11:00:00.000Z')
+
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-1')).toBeNull()
+  })
+
+  it('只在本会话内查：别处会话的回复不算', () => {
+    insMsg('m1', 's1', 'agent', 'agent-1', '2026-11-15T10:00:00.000Z')
+    insMsg('m2', 's2', 'agent', 'agent-1', '2026-11-15T20:00:00.000Z')
+
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-1')).toBe('2026-11-15T10:00:00.000Z')
+  })
+
+  it('多条按 created_at 倒序取最近一条（显式错开时间；走 idx_messages_session 无临时排序）', () => {
+    // 契约 B：`id` 是 UUID v4，同毫秒下 `id DESC` 只是稳定 tie-break、不是插入序；
+    // 故「最近一条」必须用错开的 created_at 断言，不能拿同毫秒两条反推插入顺序。
+    insMsg('m-old', 's1', 'agent', 'agent-1', '2026-11-15T10:00:00.000Z')
+    insMsg('m-new', 's1', 'agent', 'agent-1', '2026-11-15T12:00:00.000Z')
+    insMsg('m-mid', 's1', 'agent', 'agent-1', '2026-11-15T11:00:00.000Z')
+
+    const plan = db
+      .prepare(
+        `EXPLAIN QUERY PLAN SELECT created_at FROM messages
+         WHERE session_id = ? AND agent_id = ? AND role = 'agent'
+         ORDER BY created_at DESC, id DESC LIMIT 1`
+      )
+      .all('s1', 'agent-1') as Array<{ detail: string }>
+    const planText = plan.map((p) => p.detail).join(' ')
+    expect(planText).toContain('idx_messages_session')
+    expect(planText).not.toContain('TEMP B-TREE')
+
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-1')).toBe('2026-11-15T12:00:00.000Z')
+  })
+
+  it('返回**原始值**不归一化（秒级老行原样透出，归一在比较侧做）', () => {
+    insMsg('m-old', 's1', 'agent', 'agent-1', '2026-11-15 10:00:00')
+
+    expect(messagesRepo.getLastAgentMessageAt('s1', 'agent-1')).toBe('2026-11-15 10:00:00')
   })
 })

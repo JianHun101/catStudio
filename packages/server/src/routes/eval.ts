@@ -64,7 +64,12 @@ import {
 import type { SpanRow, LlmSpanDetail } from '../db/repository/index.js'
 import { extractCitationMarkers } from '../memory/citationMarkers.js'
 import { episodeStats } from '../eval/episodes.js'
-import { aggregateMetrics, WINDOW_DAYS } from '../eval/l1-aggregator.js'
+import {
+  aggregateMetrics,
+  alertThresholds,
+  evaluateBreaches,
+  WINDOW_DAYS,
+} from '../eval/l1-aggregator.js'
 import { buildChains } from '../eval/chain-query.js'
 import { agreementRate, spearman } from '../eval/phase0.js'
 import { envNumber } from '../env-number.js'
@@ -257,16 +262,28 @@ export async function evalRoutes(app: FastifyInstance): Promise<void> {
   })
 
   /**
-   * L1 八口径聚合（P1-A）。
+   * L1 八口径聚合（P1-A）+ 样本门分档。
    *
    * 路径**必须**是 `l1-metrics`——`/api/eval/aggregates`（上方）已被 L2 按猫评分聚合占用，
    * 撞名会静默覆盖。
    *
-   * **纯读**：只调 `aggregateMetrics()`，**不得**触发 `runL1Aggregation()` 的滞回状态机
-   * 与告警投递——那是定时任务的事，被一次 GET 顺带触发 = 假告警。
+   * **纯读**：只调 `aggregateMetrics()` + 纯函数 `evaluateBreaches()`，**不得**触发
+   * `runL1Aggregation()` 的滞回状态机——那是定时任务的事，被一次 GET 顺带触发 = 假告警。
+   * 返回 `thresholds` / `breaches` / `insufficient`：破线与样本不足的分档由服务端算，
+   * 前端不重算（同一规则只留一处实现）。评估告警改由本端点供评估中心与全局横幅读取，
+   * 不再经 `messages` 落会话。
    */
   app.get('/api/eval/l1-metrics', async (_req, reply) => {
-    return reply.send({ windowDays: WINDOW_DAYS, ...aggregateMetrics() })
+    const metrics = aggregateMetrics()
+    const thresholds = alertThresholds()
+    const { broken, insufficient } = evaluateBreaches(metrics, thresholds)
+    return reply.send({
+      windowDays: WINDOW_DAYS,
+      ...metrics,
+      thresholds,
+      breaches: broken,
+      insufficient,
+    })
   })
 
   /**
@@ -274,7 +291,7 @@ export async function evalRoutes(app: FastifyInstance): Promise<void> {
    * 回答「哪条链耗时最长 / 卡在哪一跳」。
    *
    * 取数归 repo、变换归 `eval/chain-query.ts` 纯函数，本路由只做「取数 → 调纯函数 → 返回」。
-   * 字段级契约见 `docs/run/eval-system/P1-a-backend-chain-query.md`（P1-B 前端按此消费）。
+   * 字段级契约见 `docs/plans/eval-system.md`（P1-B 前端按此消费）。
    */
   app.get('/api/eval/chains', async (req, reply) => {
     const { limit: rawLimit, windowDays: rawWindow } = req.query as {
@@ -368,7 +385,7 @@ export async function evalRoutes(app: FastifyInstance): Promise<void> {
     return reply.send({ ok: true, traces })
   })
 
-  // ─── T2 执行追踪查询页（票 docs/run/ui-redesign/T2-trace-page.md）─────────────
+  // ─── T2 执行追踪查询页（票 ui-redesign T2）─────────────
   //
   // 五个口分成**两种取数时机**，这是刻意的：
   // · 列表 + `execution-detail` 是「行一展开就要」的（决策明细与节清单都很小），随展开一次拉全；

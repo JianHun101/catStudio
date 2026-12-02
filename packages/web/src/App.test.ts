@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import appSource from './App.vue?raw'
 import chatPanelSource from './components/ChatPanel.vue?raw'
+import sessionListSource from './components/SessionList.vue?raw'
+import trashViewSource from './components/TrashView.vue?raw'
 
 /**
  * Verify the global settings entry (App.vue 52px 图标轨道齿轮 → SettingsView).
@@ -109,7 +111,7 @@ describe('App.vue 布局骨架（T1：52px 轨道 + 会话栏 + 主区 + 右栏�
   })
 
   it('三栏列位显式钉死——不依赖自动放置（left-closed 会话栏 display:none 会让后继栏整体前移一格）', () => {
-    // 病灶（票 docs/run/left-closed-collapse/ticket.md）：`.panel-left` 在 left-closed 态
+    // 病灶（票 left-closed-collapse；见 `docs/lessons/display-none-grid-item-breaks-autoplacement.md`）：`.panel-left` 在 left-closed 态
     // `display:none` ⇒ 不再是 grid item ⇒ 自动放置把 `.panel-center` 放进 0 宽首列，主区塌 0；
     // 且塌陷后 ChatPanel 的展开按钮被挤到 52px 轨道底下（真机 elementFromPoint 命中轨道），
     // 用户点不回去 = 单向死锁。修法是把「哪一栏在哪一列」从自动放置改成显式声明。
@@ -167,7 +169,7 @@ describe('App.vue 布局骨架（T1：52px 轨道 + 会话栏 + 主区 + 右栏�
   })
 })
 
-describe('App.vue T4 全局轨道统一（票面 docs/run/ui-redesign/T4-global-rail.md）', () => {
+describe('App.vue T4 全局轨道统一（票面 ui-redesign T4）', () => {
   // 病灶：T1 把 52px 轨道做进了 `.app-layout` **内部**，而三个覆盖层是 `fixed inset 0`
   // 的全屏模态——打开设置/追踪/评估时 `.app-layout` 被 v-show 隐藏，整条轨道随之消失，
   // 三个视图各自靠「页头 + ✕」返回（用户原话：「设置页左侧导航栏跟原型不一样」）。
@@ -199,9 +201,9 @@ describe('App.vue T4 全局轨道统一（票面 docs/run/ui-redesign/T4-global-
     expect(main![0]).toContain('min-width: 0')
   })
 
-  it('激活态单源：currentView 四值派生，四个按钮各挂 .on + aria-current', () => {
+  it('激活态单源：currentView 五值派生（T4 增加 trash），四个按钮各挂 .on + aria-current', () => {
     expect(appSource).toMatch(
-      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'settings'>\(/
+      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'settings' \| 'trash'>\(/
     )
     // 硬编码激活态已退役——留着它，打开设置页时 💬 仍是亮的
     expect(appSource).not.toContain('class="rail-btn on"')
@@ -230,10 +232,11 @@ describe('App.vue T4 全局轨道统一（票面 docs/run/ui-redesign/T4-global-
     }
   })
 
-  it('覆盖层不再自带关闭按钮：App.vue 里一个 @close 都不剩', () => {
-    // 三个覆盖层的 ✕ 与各自 SFC 里的 `close` emit 同批退役
-    // （「✕ 清零 / 弹窗级关闭按钮保留」由三个视图自己的静态断言覆盖）
-    expect(appSource).not.toContain('@close')
+  it('三个全屏覆盖层不再自带关闭按钮（回收站「返回聊天」不算覆盖层关闭）', () => {
+    // 三个全屏页的 ✕ 与各自 SFC 里的 `close` emit 同批退役；T4 的 TrashView
+    // 是中心区视图，它的 @close（返回聊天）是合法入口，不在此列。
+    expect(appSource).not.toMatch(/<(SettingsView|EvaluationView|TraceView)[^>]*@close/)
+    expect(appSource).toContain('@close="closeTrash"')
   })
 })
 
@@ -242,5 +245,77 @@ describe('ChatPanel 会话区无设置入口残留', () => {
     expect(chatPanelSource).not.toContain('btn-bindings')
     expect(chatPanelSource).not.toContain('showBindings')
     expect(chatPanelSource).not.toContain('ConnectorBindingsModal')
+  })
+})
+
+describe('App.vue 回收站中心区视图（T4）', () => {
+  it('showTrash 默认关闭；TrashView 在中心区 v-if（不是全屏覆盖层）', () => {
+    expect(appSource).toContain('const showTrash = ref(false)')
+    expect(appSource).toContain("import TrashView from './components/TrashView.vue'")
+    // 中心区唯一开关：TrashView 与 ChatPanel 同处 .panel-center
+    const center = appSource.match(/<div class="center-content">[\s\S]*?<\/div>\s*<\/main>/)
+    expect(center, '未找到中心区内容块').toBeTruthy()
+    expect(center![0]).toContain('<TrashView v-if="showTrash"')
+    expect(center![0]).toContain('<ChatPanel')
+    // P2-1：ChatPanel 只隐藏、不卸载（v-show）。`v-if/v-else` 会销毁重组件，
+    // 草稿/粘贴图/在途发送守卫/阅读位置都是它的本地态，销毁即丢。
+    expect(center![0]).toContain('v-show="!showTrash"')
+    expect(center![0]).toContain(':hidden="showTrash"')
+    expect(center![0]).not.toMatch(/<ChatPanel\s+v-(?:else|if)/)
+    // 三栏布局保留：回收站不是 anyOverlayOpen 的一员（否则左栏消失、点会话回聊天不可达）
+    expect(appSource).toMatch(
+      /anyOverlayOpen = computed\(\(\) => showSettings\.value \|\| showEval\.value \|\| showTrace\.value\)/
+    )
+    expect(appSource).not.toContain('showTrash.value || showSettings.value')
+  })
+
+  it('回收站与三个全屏 view 互斥：openTrash 清三者，open* 反向清 showTrash', () => {
+    const trash = appSource.match(/function openTrash\(\)[\s\S]*?\n\}/)
+    expect(trash, '未找到 openTrash').toBeTruthy()
+    expect(trash![0]).toContain('if (showTrash.value) return')
+    for (const o of ['showSettings', 'showEval', 'showTrace']) {
+      expect(trash![0], `openTrash 未关 ${o}`).toContain(`${o}.value = false`)
+    }
+    for (const fn of ['openTrace', 'openSettings', 'openEval', 'openChat']) {
+      const body = appSource.match(new RegExp(`function ${fn}\\([^)]*\\)[\\s\\S]*?\\n\\}`))
+      expect(body, `未找到 ${fn}`).toBeTruthy()
+      expect(body![0], `${fn} 未关 showTrash`).toContain('showTrash.value = false')
+    }
+  })
+
+  it('currentView 五值派生（回收站算一个视图，轨道无激活项）', () => {
+    expect(appSource).toMatch(
+      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'settings' \| 'trash'>\(/
+    )
+    expect(appSource).toContain("if (showTrash.value) return 'trash'")
+  })
+
+  it('左栏头行回收站按钮投 open-trash；点会话投 open-session → App 关回收站', () => {
+    expect(appSource).toContain('@open-trash="openTrash"')
+    expect(appSource).toContain('@open-session="closeTrash"')
+    expect(appSource).toContain('function closeTrash()')
+    expect(sessionListSource).toContain("emit('open-trash')")
+    expect(sessionListSource).toContain("emit('open-session')")
+  })
+
+  it('回收站两段：按 kind 分组、组条目不给单条恢复/清除', () => {
+    expect(trashViewSource).toContain("e.kind === 'group'")
+    expect(trashViewSource).toContain("e.kind === 'session'")
+    expect(trashViewSource).toContain('整组删除 ·')
+    expect(trashViewSource).toContain('单个会话 ·')
+    // 组条目行只渲染组级动作；单条动作只在会话条目分支里
+    expect(trashViewSource).toContain('restoreTrashGroup')
+    expect(trashViewSource).toContain('purgeTrashGroup')
+  })
+
+  it('单删撤销 toast 宿在 App 根级（回收站/全屏页打开时也可见），ChatPanel 不承载', () => {
+    // P3-1：toast 若留在 ChatPanel 内，进回收站时 v-show 把它一起藏住，5 秒窗口静默过期
+    expect(appSource).toContain('store.undoToast')
+    expect(appSource).toContain('store.undoLastTrash()')
+    expect(appSource).toContain('store.dismissUndoToast()')
+    expect(chatPanelSource).not.toContain('store.undoToast')
+    expect(chatPanelSource).not.toContain('undo-trash-toast')
+    expect(chatPanelSource).not.toContain('TrashView')
+    expect(chatPanelSource).not.toContain('trashEntries')
   })
 })

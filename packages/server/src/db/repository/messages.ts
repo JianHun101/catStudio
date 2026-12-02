@@ -98,16 +98,22 @@ export function getAgentRepliesAfter(sessionId: string, afterCreatedAt: string):
     .all(sessionId, 'agent', afterCreatedAt) as MessageRow[]
 }
 
-/** 获取会话的历史消息（用于前端加载，含 system 消息如「重启完成」等需用户可见，限制条数） */
+/** 获取会话的历史消息（用于前端首屏加载，含 system 消息如「重启完成」等需用户可见）。
+ *
+ *  **取最新 limit 条**再反转为 ASC：首屏要的是「刷新后先看到最新」，不是「最早一页」。
+ *  旧实现是 `ORDER BY created_at ASC LIMIT ?`——长会话里刷新后停在最早 200 条，最新的
+ *  反而一条都不在；向上翻看更早由前端带 `before` 走 `getSessionMessagesRange` 补。
+ *  `id DESC` 是必需 tie-break：并发写会同毫秒、老库整秒行折成 `.000Z` 后全同值。 */
 export function getSessionHistory(sessionId: string, limit: number = 200): MessageRow[] {
-  return db
+  const rows = db
     .prepare(
       `SELECT * FROM messages
        WHERE session_id = ?
-       ORDER BY created_at ASC
+       ORDER BY created_at DESC, id DESC
        LIMIT ?`
     )
     .all(sessionId, limit) as MessageRow[]
+  return rows.reverse()
 }
 
 /** 跨会话最新 agent 消息（倒序，Phase 0 候选样本收集用——不限会话挑 DS 族回复） */
@@ -293,21 +299,95 @@ export function countBySession(sessionId: string): number {
   return row?.cnt || 0
 }
 
-/** 获取带 Agent 名称的消息（用于交接总结） */
-export function getMessagesWithAgentName(
+/**
+ * 本会话中该 agent **最近一条回复**的 `created_at`（票 B 契约 B；原始值，不归一化）。
+ *
+ * 用途：唤醒自检的对比锚点——回答「自**你**上次说话以来，进程重启过没有」。
+ * 不用触发消息做锚：用户重启后再发消息的场景会恒判「未重启」，恰好错过要治的事故。
+ *
+ * 不用上下文里的消息数组：`relevantMessages` 是可见性过滤 + 折叠压缩后的窗口，
+ * 长会话里本猫上一条发言可能已不在窗口内——而那恰是「等重启」最常发生的位置。
+ * 锚点必须查库。
+ *
+ * 排序 `created_at DESC, id DESC` 与列表同口径：同一毫秒多条时靠 `id` 定序。
+ * 走既有 `idx_messages_session(session_id, created_at, id)`。
+ */
+export function getLastAgentMessageAt(sessionId: string, agentId: string): string | null {
+  const row = db
+    .prepare(
+      `SELECT created_at FROM messages
+       WHERE session_id = ? AND agent_id = ? AND role = 'agent'
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`
+    )
+    .get(sessionId, agentId) as { created_at: string } | undefined
+  return row?.created_at ?? null
+}
+
+/**
+ * 批量取每个会话**最后一条对话消息（user/agent）**的 `created_at`（T6：列表行
+ * 「最后消息时间」）。
+ *
+ * 系统通告（广播、重启告警）不代表会话活动，**不计入**——2026-11-15 真机反馈：历史
+ * 「评估告警」广播把 48 个会话的时间钉在同一秒，列表全显示 11月5日（原「不区分
+ * user/agent/system」口径作废）。只有系统通告的会话因此不出现，调用方按 `?? null`
+ * 投影成「无时间」。
+ *
+ * `MAX(created_at)` 分组一次取全量——**禁止逐会话查**（N 个会话就是 N 次往返，
+ * 列表首屏立刻变成 N+1）。返回 Map：无对话消息的会话不出现。
+ *
+ * 比较/返回口径：`messages.created_at` 自票 5 起是 ISO 毫秒，入参已是 ISO。SQL 的
+ * `MAX(created_at)` 是**字符串比较**，秒级与 ISO 在同一天混存时会选错行（`' '` < `'T'`）；
+ * 那是存储面的迁移问题，需要在 SQL 内先归一，不能靠本函数兜。这里的 `toIsoDb` 只做
+ * **返回形态**归一（纯秒级老行折成 `.000Z`），保证 wire 面只有 ISO 一种形态。
+ */
+export function getLastMessageAtBySessionIds(sessionIds: readonly string[]): Map<string, string> {
+  const result = new Map<string, string>()
+  if (sessionIds.length === 0) return result
+  const placeholders = sessionIds.map(() => '?').join(', ')
+  const rows = db
+    .prepare(
+      `SELECT session_id, MAX(created_at) AS last_at
+       FROM messages
+       WHERE session_id IN (${placeholders}) AND role <> 'system'
+       GROUP BY session_id`
+    )
+    .all(...sessionIds) as Array<{ session_id: string; last_at: string }>
+  for (const row of rows) result.set(row.session_id, toIsoDb(row.last_at))
+  return result
+}
+
+/**
+ * 摘要输入分页串读：按 `(created_at, id)` **正序**取一页带 Agent 名称的消息。
+ *
+ * 摘要生成必须读**全量**（旧的 `limit=300` 会让第 300 条之前的早期信息静默丢失），
+ * 但一次性 `SELECT *` 全表在长会话里内存尖峰同样不可取——调用方（handoff）按页
+ * 串读直到返回不足 `limit`。
+ *
+ * @param after 排他游标（上一页末条）；null = 从会话最早一条开始
+ * @param limit 单页条数（1-1000）
+ */
+export function getMessagesWithAgentNamePage(
   sessionId: string,
-  limit: number = 300
+  after: { createdAt: string; id: string } | null,
+  limit = 200
 ): MessageWithAgentName[] {
+  const rawLimit = Number.isFinite(limit) ? Math.min(1000, Math.max(1, Math.floor(limit))) : 200
+  const cursorClause = after ? 'AND (m.created_at > ? OR (m.created_at = ? AND m.id > ?))' : ''
+  const params: Array<string | number> = after
+    ? [sessionId, after.createdAt, after.createdAt, after.id, rawLimit]
+    : [sessionId, rawLimit]
   return db
     .prepare(
       `SELECT m.*, a.name as agent_name
        FROM messages m
        LEFT JOIN agents a ON m.agent_id = a.id
        WHERE m.session_id = ? AND m.role != 'system'
-       ORDER BY m.created_at DESC
+       ${cursorClause}
+       ORDER BY m.created_at ASC, m.id ASC
        LIMIT ?`
     )
-    .all(sessionId, limit) as MessageWithAgentName[]
+    .all(...params) as MessageWithAgentName[]
 }
 
 /**

@@ -6,6 +6,8 @@ import SessionAgentsPanel from './components/SessionAgentsPanel.vue'
 import SettingsView from './views/SettingsView.vue'
 import EvaluationView from './views/EvaluationView.vue'
 import TraceView from './views/TraceView.vue'
+import TrashView from './components/TrashView.vue'
+import EvalAlertBanner from './components/EvalAlertBanner.vue'
 import { useChatStore } from '@/stores/chat'
 
 const store = useChatStore()
@@ -19,15 +21,24 @@ const showEval = ref(false)
 /** 全屏执行追踪 view 切换（T2）——入口在根级轨道 ⚙，另有气泡 footer ⚙ 带预选进入 */
 const showTrace = ref(false)
 
+/**
+ * 回收站视图（T4）。它与三个全屏页**互斥**，但**不是覆盖层**：回收站是中心区视图
+ * （左栏会话列表保留，点任一会话即回到聊天）。因此它决定 `.panel-center` 渲染什么，
+ * 而不是把整块 `.app-layout` 藏起来——否则「点会话回聊天」没有入口。
+ */
+const showTrash = ref(false)
+
 /** 气泡 ⚙ 进来时预选的执行 id（轨道直接进来为 null = 只看列表不预选） */
 const tracePreselect = ref<string | null>(null)
 
 /** 轨道四按钮的激活态单源：无覆盖层 = 聊天。`.on` 与 `aria-current` 都读它——
- *  两处各判一次的话，加第五个视图时必有一处漏改且不报错（复述面分叉老形态）。 */
-const currentView = computed<'chat' | 'trace' | 'eval' | 'settings'>(() => {
+ *  两处各判一次的话，加第五个视图时必有一处漏改且不报错（复述面分叉老形态）。
+ *  回收站也算一个视图（`trash`），但轨道没有对应按钮，故四种激活态之外不亮任何一项。 */
+const currentView = computed<'chat' | 'trace' | 'eval' | 'settings' | 'trash'>(() => {
   if (showSettings.value) return 'settings'
   if (showEval.value) return 'eval'
   if (showTrace.value) return 'trace'
+  if (showTrash.value) return 'trash'
   return 'chat'
 })
 
@@ -39,6 +50,7 @@ function openTrace(executionId: string | null = null): void {
   showTrace.value = true
   showSettings.value = false
   showEval.value = false
+  showTrash.value = false
 }
 
 /** 打开设置页（T4：轨道齿轮）。互斥与幂等同 `openTrace`。 */
@@ -47,6 +59,7 @@ function openSettings(): void {
   showSettings.value = true
   showEval.value = false
   showTrace.value = false
+  showTrash.value = false
 }
 
 /** 打开评估中心（T4：轨道 📊）。 */
@@ -55,14 +68,30 @@ function openEval(): void {
   showEval.value = true
   showSettings.value = false
   showTrace.value = false
+  showTrash.value = false
 }
 
-/** 回聊天（轨道 💬）：关掉全部覆盖层——这就是「轨道即导航」的返回手段（✕ 已退役）。
+/** 打开回收站（左栏头行回收站按钮）。与三个全屏页互斥；底层三栏保留（只换中心区内容）。 */
+function openTrash(): void {
+  if (showTrash.value) return
+  showTrash.value = true
+  showSettings.value = false
+  showEval.value = false
+  showTrace.value = false
+}
+
+/** 关闭回收站回聊天（点「返回聊天」或左栏任一会话时调用）。 */
+function closeTrash(): void {
+  showTrash.value = false
+}
+
+/** 回聊天（轨道 💬）：关掉全部覆盖层与回收站——这就是「轨道即导航」的返回手段（✕ 已退役）。
  *  `app-layout` 是 v-show ⇒ 切回零重建；顺带清预选，使「轨道进追踪页」恒为只看列表。 */
 function openChat(): void {
   showSettings.value = false
   showEval.value = false
   showTrace.value = false
+  showTrash.value = false
   tracePreselect.value = null
 }
 
@@ -74,7 +103,9 @@ function onTraceJump(messageId: string, sessionId: string): void {
   store.requestFocusMessage(messageId)
 }
 
-/** 任何全屏 view 开着时，底层三栏布局不显示（保活靠 v-show——切回来零重建） */
+/** 任何**全屏**视图开着时，底层三栏布局不显示（保活靠 v-show——切回来零重建）。
+ *  回收站（`showTrash`）不在此列：它是中心区视图，左栏必须保留（点会话回聊天）；
+ *  它与三个全屏页的互斥由 `open*` 函数逐个清理保证，不是靠这个开关。 */
 const anyOverlayOpen = computed(() => showSettings.value || showEval.value || showTrace.value)
 
 /** User manually toggled the left sidebar — once set, auto-hide on narrow windows
@@ -134,11 +165,33 @@ onUnmounted(() => {
     </div>
   </Transition>
 
+  <!-- 单删撤销 toast（T4）：宿在 App 根级而非 ChatPanel 内——回收站/三个全屏页打开时
+       ChatPanel 被隐藏（v-show），toast 挂在它里面会一起被藏住，5 秒窗口静默过期。
+       计时与动作都在 store（`undoToast` / `undoLastTrash`），这里只渲染。 -->
+  <div v-if="store.undoToast" class="undo-trash-toast" role="status">
+    <span class="undo-trash-text">
+      「{{ store.undoToast.title }}」已移入回收站 · 剩 {{ store.undoToast.daysLeft }} 天
+    </span>
+    <button type="button" class="undo-trash-action" @click="store.undoLastTrash()">撤销</button>
+    <button
+      type="button"
+      class="undo-trash-close"
+      title="关闭"
+      aria-label="关闭撤销提示"
+      @click="store.dismissUndoToast()"
+    >
+      ✕
+    </button>
+  </div>
+
+  <!-- 全局评估告警横幅（自包含：自己拉 l1-metrics；破线才渲染） -->
+  <EvalAlertBanner @open-eval="openEval" />
+
   <div class="app-root">
     <!-- 52px 图标轨道（T4：从 .app-layout 内部提到根级常驻）：logo + 会话/追踪/评估 + 底部设置。
          全局入口从旧「会话栏底部 footer」上移到此处——会话栏可整栏收起，轨道不能；
          T4 起设置/追踪/评估打开时轨道同样常驻（原型 v6：**轨道就是导航**，故 ✕ 关闭按钮已退役）。
-         当前视图的按钮挂 `.on`（accent-soft 底 + 左缘 3px 竖条）。 -->
+         当前视图的按钮挂 `.on`（B·改：accent-soft 淡底 + 文字加深，无左缘竖条）。 -->
     <nav class="app-rail" aria-label="主导航">
       <div class="rail-logo" title="CatStudio" aria-hidden="true">
         <svg viewBox="0 0 24 24" fill="currentColor">
@@ -229,17 +282,24 @@ onUnmounted(() => {
       <div v-show="!anyOverlayOpen" class="app-layout" :class="{ 'left-closed': !leftOpen }">
         <aside class="panel-left">
           <div class="panel-inner">
-            <SessionList />
+            <SessionList @open-trash="openTrash" @open-session="closeTrash" />
           </div>
         </aside>
 
         <main class="panel-center">
           <div class="center-content">
+            <!-- 回收站是中心区视图（T4）：左栏/右栏保留，只换中心区；点任一会话回聊天。
+                 ChatPanel 用 **v-show 保活、不卸载**（P2-1）：草稿、粘贴图、`sending` 发送中
+                 守卫、阅读位置都是组件本地态，`v-if/v-else` 销毁重建会一并丢掉（在途发送
+                 回来还能重复发）。`hidden` 通知它切回时恢复阅读位置。 -->
             <ChatPanel
+              v-show="!showTrash"
               :left-sidebar-open="leftOpen"
+              :hidden="showTrash"
               @toggle-left-sidebar="toggleLeft"
               @open-trace="openTrace"
             />
+            <TrashView v-if="showTrash" @close="closeTrash" />
           </div>
         </main>
 
@@ -253,6 +313,59 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+/* ─── 单删撤销 toast（T4，根级宿主）────────── */
+
+.undo-trash-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 96px;
+  z-index: 800;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  max-width: min(560px, calc(100vw - 48px));
+  padding: 9px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  box-shadow: var(--shadow-lg);
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.undo-trash-text {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.undo-trash-action {
+  flex: none;
+  padding: 3px 10px;
+  border: 1px solid var(--accent-text);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.undo-trash-action:hover {
+  background: var(--accent);
+  color: var(--text-on-accent);
+}
+
+.undo-trash-close {
+  flex: none;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12px;
+  cursor: pointer;
+}
+
 /* ─── Error Toast ─────────────────────────── */
 
 .error-toast {
@@ -415,19 +528,20 @@ onUnmounted(() => {
 
 /* ─── Panels ─────────────────────────────── */
 
+/* B·改：三栏靠底色分层（轨道 --bg-menu → 会话栏 --bg-session → 主区 --bg-paper），
+   栏与栏之间**不画任何结构线**（border = 0）——边界由色差承担。 */
 .panel-left {
-  background: var(--bg-base);
+  background: var(--bg-session);
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  border-right: 1px solid var(--border-subtle);
 }
 
 .panel-center {
   display: flex;
   flex-direction: column;
   overflow: hidden;
-  background: var(--bg-deep);
+  background: var(--bg-paper);
 }
 
 .center-content {
@@ -438,13 +552,13 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* 右侧评估面板（300px 低密度分区——clowder-ai 精简模式） */
+/* 右侧评估面板（300px 低密度分区——clowder-ai 精简模式）。
+   B·改：沿用 --bg-base（≈ 原型 --desk），与主区 --bg-paper 靠色差分层；无 border-left。 */
 .panel-right {
   display: flex;
   flex-direction: column;
   overflow: hidden;
   background: var(--bg-base);
-  border-left: 1px solid var(--border-subtle);
 }
 
 .panel-right.right-closed {
@@ -465,12 +579,11 @@ onUnmounted(() => {
 /* ─── 52px 图标轨道（根级常驻）──────────── */
 
 .app-rail {
-  /* 定宽不吃 flex 伸缩：`flex: none` + 显式宽度。box-sizing 全局 border-box，
-     故 1px 右边框含在 52px 内——与 T1 grid track 的列宽逐像素一致。 */
+  /* 定宽不吃 flex 伸缩：`flex: none` + 显式宽度——与 T1 grid track 的列宽逐像素一致。
+     B·改：轨道用最暗一档底色与相邻会话栏分层，不再画 border-right。 */
   flex: none;
   width: 52px;
-  background: var(--bg-base);
-  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-menu);
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -501,8 +614,6 @@ onUnmounted(() => {
   width: 36px;
   height: 36px;
   flex: none;
-  /* ::before 的 3px 激活竖条要贴轨道左缘——定位锚点 */
-  position: relative;
   border: none;
   border-radius: 9px;
   background: transparent;
@@ -520,21 +631,10 @@ onUnmounted(() => {
   color: var(--text-secondary);
 }
 
-/* 激活态：accent-soft 高亮块 + 左缘 3px 竖条 */
+/* 激活态：只留 accent 淡底 + 文字加深（左缘 3px 竖条已随 B·改退役） */
 .rail-btn.on {
   background: var(--accent-soft);
   color: var(--accent-text);
-}
-
-.rail-btn.on::before {
-  content: '';
-  position: absolute;
-  left: -8px;
-  top: 8px;
-  bottom: 8px;
-  width: 3px;
-  border-radius: 2px;
-  background: var(--accent);
 }
 
 .rail-btn:disabled {

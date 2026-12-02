@@ -5,8 +5,12 @@ import { useChatStore } from '@/stores/chat'
 import {
   api,
   type ConnectorBinding,
+  type EvalAlertConfig,
+  type EvalAlertField,
   type NapcatBrowseEntry,
   type OneBotStatus,
+  type RetrievalConfig,
+  type RetrievalTopKSource,
 } from '@/composables/useApi'
 import AgentEditModal from '../components/AgentEditModal.vue'
 import SubNav from '../components/SubNav.vue'
@@ -658,14 +662,234 @@ async function saveIronLaws(): Promise<void> {
   }
 }
 
+// ─── 系统配置：评估告警（GET/POST /api/config/eval-alert——settings 优先、env 兜底）──
+// 三条告警线在设置页用百分比输入（0.3 显示 30），提交前换算回小数；
+// 两个门限是条数整数。保存后下一轮聚合（最长 1 小时）生效，无需重启。
+const evalAlertRate = ref({ successRate: 80, timeoutRate: 10, reworkRate: 30 })
+const evalAlertMinExecutions = ref(20)
+const evalAlertMinVerdicts = ref(30)
+/** 表单口径（告警线百分比、门限条数）——基线与之同口径，逐字段直接比较 */
+interface EvalAlertFormValues {
+  successRate: number
+  timeoutRate: number
+  reworkRate: number
+  minExecutions: number
+  minVerdicts: number
+}
+/** 加载/保存成功时的生效值——保存只提交与之不同的字段。未改字段不写进 settings，
+ *  继续走 env 兜底，不会被冻结成保存那一刻的值（P2-1）。 */
+const evalAlertBaseline = ref<EvalAlertFormValues | null>(null)
+const evalAlertSource = ref<Record<EvalAlertField, 'settings' | 'env'> | null>(null)
+const evalAlertLoading = ref(true)
+const evalAlertSaving = ref(false)
+const evalAlertError = ref('')
+const evalAlertSaved = ref('')
+const evalAlertFormError = ref('')
+
+/** 小数 → 百分比（两位小数，避免 0.3*100 的浮点尾巴） */
+function pctOf(rate: number): number {
+  return Number((rate * 100).toFixed(2))
+}
+
+function currentEvalAlertForm(): EvalAlertFormValues {
+  return {
+    successRate: evalAlertRate.value.successRate,
+    timeoutRate: evalAlertRate.value.timeoutRate,
+    reworkRate: evalAlertRate.value.reworkRate,
+    minExecutions: evalAlertMinExecutions.value,
+    minVerdicts: evalAlertMinVerdicts.value,
+  }
+}
+
+function applyEvalAlertConfig(cfg: EvalAlertConfig): void {
+  evalAlertRate.value = {
+    successRate: pctOf(cfg.successRate),
+    timeoutRate: pctOf(cfg.timeoutRate),
+    reworkRate: pctOf(cfg.reworkRate),
+  }
+  evalAlertMinExecutions.value = cfg.minExecutions
+  evalAlertMinVerdicts.value = cfg.minVerdicts
+  // 生效值即新基线——保存成功后基线随服务端回包更新
+  evalAlertBaseline.value = currentEvalAlertForm()
+}
+
+async function loadEvalAlertConfig(): Promise<void> {
+  evalAlertLoading.value = true
+  evalAlertError.value = ''
+  try {
+    const res = await api.getEvalAlertConfig()
+    if (disposed) return
+    applyEvalAlertConfig(res.config)
+    evalAlertSource.value = res.source
+  } catch (err: any) {
+    if (!disposed) evalAlertError.value = err.message || '评估告警配置读取失败'
+  } finally {
+    if (!disposed) evalAlertLoading.value = false
+  }
+}
+
+/** 前端校验对齐后端契约：百分比 (0,100)，门限 1..10000 整数——不通过不发请求 */
+function validateEvalAlertForm(): boolean {
+  const rates: Array<[string, number]> = [
+    ['成功率告警线', evalAlertRate.value.successRate],
+    ['超时率告警线', evalAlertRate.value.timeoutRate],
+    ['返工率告警线', evalAlertRate.value.reworkRate],
+  ]
+  for (const [label, v] of rates) {
+    if (!(typeof v === 'number' && Number.isFinite(v) && v > 0 && v < 100)) {
+      evalAlertFormError.value = `${label}必须是 0~100 之间的百分比`
+      return false
+    }
+  }
+  for (const [label, v] of [
+    ['执行样本门限', evalAlertMinExecutions.value],
+    ['审查判词门限', evalAlertMinVerdicts.value],
+  ] as Array<[string, number]>) {
+    if (!(typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 10000)) {
+      evalAlertFormError.value = `${label}必须是 1~10000 的整数`
+      return false
+    }
+  }
+  return true
+}
+
+/** 与基线逐字段比较，只拼实际改动的字段（告警线换回小数）；无改动返回 null。
+ *  基线缺失（配置尚未加载成功）同样返回 null——此时表单只是默认值，提交会把 env 兜底
+ *  冻结成默认值，宁可不发请求。 */
+function buildEvalAlertPatch(): Partial<EvalAlertConfig> | null {
+  const base = evalAlertBaseline.value
+  if (!base) return null
+  const next = currentEvalAlertForm()
+  const patch: Partial<EvalAlertConfig> = {}
+  if (next.successRate !== base.successRate) patch.successRate = next.successRate / 100
+  if (next.timeoutRate !== base.timeoutRate) patch.timeoutRate = next.timeoutRate / 100
+  if (next.reworkRate !== base.reworkRate) patch.reworkRate = next.reworkRate / 100
+  if (next.minExecutions !== base.minExecutions) patch.minExecutions = next.minExecutions
+  if (next.minVerdicts !== base.minVerdicts) patch.minVerdicts = next.minVerdicts
+  return Object.keys(patch).length > 0 ? patch : null
+}
+
+async function saveEvalAlertConfig(): Promise<void> {
+  evalAlertFormError.value = ''
+  evalAlertSaved.value = ''
+  if (!validateEvalAlertForm()) return
+  const patch = buildEvalAlertPatch()
+  if (!patch) {
+    if (evalAlertBaseline.value) {
+      evalAlertSaved.value = '没有改动需要保存'
+    } else {
+      evalAlertFormError.value = '配置尚未加载完成，请稍后重试'
+    }
+    return
+  }
+  evalAlertSaving.value = true
+  try {
+    const res = await api.saveEvalAlertConfig(patch)
+    applyEvalAlertConfig(res.config)
+    evalAlertSource.value = res.source
+    evalAlertSaved.value = '已保存——下一轮聚合（最长 1 小时）生效，无需重启'
+  } catch (err: any) {
+    evalAlertFormError.value = err.message || '保存失败'
+  } finally {
+    evalAlertSaving.value = false
+  }
+}
+
+// ─── 系统配置：检索配置（GET/POST/DELETE /api/config/retrieval——settings 优先、env 回落）──
+// 只开放 topK（1..10 整数）；maxDistance 只读回显。保存后下一轮检索立即生效，无需重启。
+const retrievalTopK = ref(3)
+const retrievalConfig = ref<RetrievalConfig | null>(null)
+const retrievalLoading = ref(true)
+const retrievalSaving = ref(false)
+const retrievalResetting = ref(false)
+const retrievalError = ref('')
+const retrievalFormError = ref('')
+const retrievalSaved = ref('')
+
+const retrievalBusy = computed(() => retrievalSaving.value || retrievalResetting.value)
+
+/** 来源短标签（设置页显示「当前来源」；默认档带上默认值，免得只看到「默认」不知道是几） */
+function retrievalSourceLabel(cfg: RetrievalConfig | null): string {
+  if (!cfg) return ''
+  const map: Record<RetrievalTopKSource, string> = {
+    settings: '设置页',
+    env: '环境变量',
+    default: `默认（${cfg.defaultTopK}）`,
+  }
+  return map[cfg.topKSource]
+}
+
+function applyRetrievalConfig(cfg: RetrievalConfig): void {
+  retrievalConfig.value = cfg
+  retrievalTopK.value = cfg.topK
+}
+
+async function loadRetrievalConfig(): Promise<void> {
+  retrievalLoading.value = true
+  retrievalError.value = ''
+  try {
+    const res = await api.getRetrievalConfig()
+    if (disposed) return
+    applyRetrievalConfig(res)
+  } catch (err: any) {
+    if (!disposed) retrievalError.value = err.message || '检索配置读取失败'
+  } finally {
+    if (!disposed) retrievalLoading.value = false
+  }
+}
+
+/** 前端校验对齐后端契约：1..10 整数——不通过不发请求（后端同样会 400） */
+function validateRetrievalTopK(): boolean {
+  const v = retrievalTopK.value
+  if (!(typeof v === 'number' && Number.isInteger(v) && v >= 1 && v <= 10)) {
+    retrievalFormError.value = 'topK 必须是 1~10 的整数'
+    return false
+  }
+  return true
+}
+
+async function saveRetrievalConfig(): Promise<void> {
+  retrievalFormError.value = ''
+  retrievalSaved.value = ''
+  if (!validateRetrievalTopK()) return
+  retrievalSaving.value = true
+  try {
+    const res = await api.saveRetrievalConfig(retrievalTopK.value)
+    // 只有服务端回包成功才应用新值——失败时表单保留用户输入、生效值/来源不动
+    applyRetrievalConfig(res)
+    retrievalSaved.value = '已保存——下一轮检索立即生效，无需重启'
+  } catch (err: any) {
+    retrievalFormError.value = err.message || '保存失败'
+  } finally {
+    retrievalSaving.value = false
+  }
+}
+
+async function resetRetrievalConfig(): Promise<void> {
+  retrievalFormError.value = ''
+  retrievalSaved.value = ''
+  retrievalResetting.value = true
+  try {
+    const res = await api.resetRetrievalConfig()
+    applyRetrievalConfig(res)
+    retrievalSaved.value = '已恢复默认——下一轮检索立即生效，无需重启'
+  } catch (err: any) {
+    retrievalFormError.value = err.message || '恢复默认失败'
+  } finally {
+    retrievalResetting.value = false
+  }
+}
+
 onMounted(() => {
-  // 设置页为常驻视图（v-show 切类保持挂载）——一次拉齐五份数据
+  // 设置页为常驻视图（v-show 切类保持挂载）——一次拉齐七份数据
   loadBindings()
   refresh()
   loadConfig()
   initCtxConfig()
   loadSummaryConfig()
   loadIronLaws()
+  loadEvalAlertConfig()
+  loadRetrievalConfig()
 })
 onUnmounted(() => {
   disposed = true
@@ -1225,6 +1449,71 @@ onUnmounted(() => {
           </section>
 
           <section class="config-section">
+            <div class="section-title">检索配置</div>
+            <div class="card-sub">下一轮检索立即生效，无需重启。</div>
+            <!-- 检索配置（topK；settings 表 memory_top_k 优先、MEMORY_TOP_K 回落、默认 3） -->
+            <div class="ctx-card">
+              <div class="ctx-info">
+                每轮记忆检索最多注入的「节」数（topK）。调大只增加注入量与成本，不解决「池里没有相关片」——
+                本仓定量清算结论是主病灶在语料覆盖，不在名额；超出上下文预算会被截断，实际注入可能少于设定值。
+              </div>
+
+              <div v-if="retrievalLoading" class="list-hint">加载中…</div>
+              <div v-else-if="retrievalError" class="error-msg">{{ retrievalError }}</div>
+              <template v-else>
+                <div class="frow">
+                  <span class="label">
+                    注入节数上限（topK）
+                    <span class="src-tag">{{ retrievalSourceLabel(retrievalConfig) }}</span>
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="retrievalTopK"
+                      type="number"
+                      min="1"
+                      max="10"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="retrievalBusy"
+                    />
+                  </div>
+                </div>
+
+                <div class="kv">
+                  <span class="k">当前生效值</span>
+                  <span class="v">{{ retrievalConfig?.topK ?? '—' }}</span>
+                  <span class="src">{{ retrievalSourceLabel(retrievalConfig) }}</span>
+                </div>
+
+                <div class="ctx-hint">
+                  取值 1~10 的整数。优先使用设置页的值；未设置时回落到环境变量
+                  MEMORY_TOP_K，再回落到代码默认 3。恢复默认 = 删除设置页的值，回落环境变量/默认。
+                </div>
+
+                <div v-if="retrievalFormError" class="error-msg">{{ retrievalFormError }}</div>
+                <div v-if="retrievalSaved" class="ok-msg">{{ retrievalSaved }}</div>
+
+                <div class="form-actions">
+                  <button
+                    class="btn btn-create"
+                    :disabled="retrievalBusy"
+                    @click="saveRetrievalConfig"
+                  >
+                    {{ retrievalSaving ? '保存中…' : '保存检索配置' }}
+                  </button>
+                  <button
+                    class="btn btn-stop"
+                    :disabled="retrievalBusy"
+                    @click="resetRetrievalConfig"
+                  >
+                    {{ retrievalResetting ? '恢复中…' : '恢复默认' }}
+                  </button>
+                </div>
+              </template>
+            </div>
+          </section>
+
+          <section class="config-section">
             <div class="section-title">摘要配置</div>
             <div class="card-sub">保存后需重启 server 才生效（写 .env）。</div>
             <!-- 摘要配置：交接摘要/记忆改写模型（SUMMARY_MODEL/SUMMARY_API_KEY 写 .env，重启生效） -->
@@ -1333,6 +1622,142 @@ onUnmounted(() => {
                 <div class="form-actions">
                   <button class="btn btn-create" :disabled="ironLawsSaving" @click="saveIronLaws">
                     {{ ironLawsSaving ? '保存中…' : '保存铁律' }}
+                  </button>
+                </div>
+              </template>
+            </div>
+          </section>
+
+          <section class="config-section">
+            <div class="section-title">评估告警</div>
+            <div class="card-sub">下一轮聚合（最长 1 小时）生效，无需重启。</div>
+            <!-- 评估告警阈值（三条告警线 + 两个样本门限；settings 表优先、env 兜底） -->
+            <div class="ctx-card">
+              <div class="ctx-info">
+                评估中心与页面顶部横幅按这里的阈值判定告警。三条告警线用百分比填写（30 =
+                30%）；两个门限是样本条数——样本不足时对应指标不判定、不告警。 保存后下一轮聚合
+                （最长 1 小时）生效，无需重启。
+              </div>
+
+              <div v-if="evalAlertLoading" class="list-hint">加载中…</div>
+              <div v-else-if="evalAlertError" class="error-msg">{{ evalAlertError }}</div>
+              <template v-else>
+                <div class="frow">
+                  <span class="label">
+                    成功率告警线
+                    <span v-if="evalAlertSource?.successRate === 'settings'" class="src-tag"
+                      >已自定义</span
+                    >
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="evalAlertRate.successRate"
+                      type="number"
+                      min="0.01"
+                      max="99.99"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="evalAlertSaving"
+                    />
+                    <span class="pct-suffix">%</span>
+                  </div>
+                </div>
+                <div class="frow">
+                  <span class="label">
+                    超时率告警线
+                    <span v-if="evalAlertSource?.timeoutRate === 'settings'" class="src-tag"
+                      >已自定义</span
+                    >
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="evalAlertRate.timeoutRate"
+                      type="number"
+                      min="0.01"
+                      max="99.99"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="evalAlertSaving"
+                    />
+                    <span class="pct-suffix">%</span>
+                  </div>
+                </div>
+                <div class="frow">
+                  <span class="label">
+                    返工率告警线
+                    <span v-if="evalAlertSource?.reworkRate === 'settings'" class="src-tag"
+                      >已自定义</span
+                    >
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="evalAlertRate.reworkRate"
+                      type="number"
+                      min="0.01"
+                      max="99.99"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="evalAlertSaving"
+                    />
+                    <span class="pct-suffix">%</span>
+                  </div>
+                </div>
+                <div class="frow">
+                  <span class="label">
+                    执行样本门限
+                    <span v-if="evalAlertSource?.minExecutions === 'settings'" class="src-tag"
+                      >已自定义</span
+                    >
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="evalAlertMinExecutions"
+                      type="number"
+                      min="1"
+                      max="10000"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="evalAlertSaving"
+                    />
+                    <span class="pct-suffix">条</span>
+                  </div>
+                </div>
+                <div class="frow">
+                  <span class="label">
+                    审查判词门限
+                    <span v-if="evalAlertSource?.minVerdicts === 'settings'" class="src-tag"
+                      >已自定义</span
+                    >
+                  </span>
+                  <div class="ctl">
+                    <input
+                      v-model.number="evalAlertMinVerdicts"
+                      type="number"
+                      min="1"
+                      max="10000"
+                      step="1"
+                      class="input input-ctx"
+                      :disabled="evalAlertSaving"
+                    />
+                    <span class="pct-suffix">条</span>
+                  </div>
+                </div>
+
+                <div class="ctx-hint">
+                  成功率/超时率需达到「执行样本门限」才判定；返工率（建议率 + 驳回率）需达到
+                  「审查判词门限」才判定。样本不足时评估中心对应卡片灰显并标注「需 ≥ N」。
+                </div>
+
+                <div v-if="evalAlertFormError" class="error-msg">{{ evalAlertFormError }}</div>
+                <div v-if="evalAlertSaved" class="ok-msg">{{ evalAlertSaved }}</div>
+
+                <div class="form-actions">
+                  <button
+                    class="btn btn-create"
+                    :disabled="evalAlertSaving"
+                    @click="saveEvalAlertConfig"
+                  >
+                    {{ evalAlertSaving ? '保存中…' : '保存评估告警' }}
                   </button>
                 </div>
               </template>
@@ -1707,6 +2132,7 @@ select.input {
 .form-actions {
   display: flex;
   justify-content: flex-end;
+  gap: 8px;
   margin-top: 4px;
 }
 
@@ -2148,6 +2574,23 @@ select.input {
   font-family: var(--font-mono);
   font-size: 12px;
   flex-shrink: 0;
+}
+
+/* 评估告警卡：百分比/条数单位后缀 + 「已自定义」来源小标 */
+.pct-suffix {
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.src-tag {
+  margin-left: 4px;
+  padding: 0 4px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--text-secondary);
+  background: var(--accent-soft);
+  white-space: nowrap;
 }
 
 /* ─── 铁律编辑块（textarea 全文——settings 表优先、seed 常量兜底） ─── */

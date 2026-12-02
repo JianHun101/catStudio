@@ -44,7 +44,9 @@
  * 票 1 的 fix-forward 补建（补主库缺失的 `retrieval_*` / `spans` 五表九索引，OQ1 实测 +
  * 店长裁决 ②）、票 2 的三条索引（spec §3.2）、票 5 的 `messages` 重建（spec §4.4 纪律 7
  * 过程式通道）、票 6 批一的 D3 归一 + 7 张叶子表重建（B 范围 FK/CHECK/时间口径）、票 7 的
- * `sessions.archived_at` 列与活跃列表部分索引（spec §4.1 归档）——来龙去脉见各条上方注释。
+ * `sessions.archived_at` 列与活跃列表部分索引（spec §4.1 归档）、T1 的分组两轴模型
+ * （`session_groups` + `sessions.group_id/deleted_at` + 活跃索引换 `idx_sessions_live`）
+ * ——来龙去脉见各条上方注释。
  * （上句原以「当前挂着十五条，」开头，票 10 已删——那是**每次追加都要改的计数**，而数量
  * 早已被 `toHaveLength` 断言钉死，留着只是一处人人要碰的必撞点。）
  *
@@ -62,8 +64,10 @@
  *   并入基线列清单，老库「缺列」这条路径根本不成立（旧机制每次启动全量重跑，缺列会
  *   以 SELECT 报错的形式当场暴露，不会静默）。**基线集里一条 ALTER 都不剩**——`ADD
  *   COLUMN` 没有 `IF NOT EXISTS`，正因如此压扁时全部并进了建表列清单；追加区新增的
- *   `sessions.archived_at` 是台账立闸后**唯一**的加列条目，故它挂探针是特例而非常态
- *   （详见上节第二类触发场景）。
+ *   `sessions.archived_at` 是台账立闸后**第一条**加列条目，故它挂探针是特例而非常态
+ *   （详见上节第二类触发场景）。票 7 之后 `T1（分组两轴模型）` 又加了两列
+ *   （`sessions.group_id` / `sessions.deleted_at`），同一条迁移里还建表/换索引，故它的
+ *   探针判「整条效果是否已齐」而非单列存在性（见该条目 `verify`）。
  */
 import type Database from 'better-sqlite3'
 import { rebuildTable, type RebuildColumn } from './rebuild.js'
@@ -153,6 +157,14 @@ function tableSql(db: Database.Database, name: string): string | undefined {
 function columnExists(db: Database.Database, table: string, column: string): boolean {
   const rows = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>
   return rows.some((r) => r.name === column)
+}
+
+/** 某索引是否已存在（`sqlite_master` 口径，部分索引同样是 `type='index'`）。 */
+function indexExists(db: Database.Database, name: string): boolean {
+  return (
+    db.prepare(`SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?`).get(name) !==
+    undefined
+  )
 }
 
 /**
@@ -1189,15 +1201,9 @@ ALTER TABLE review_parse_failures_rebuilt RENAME TO review_parse_failures`,
     verify: (db) => columnExists(db, 'sessions', 'archived_at'),
   },
   {
-    // 部分索引：只索引**活跃**会话（归档行不进索引，列表默认查询也不需要它们）。
-    // 正文与 `listActiveSessions()` 的 WHERE 逐字对应——部分索引要生效，查询的 WHERE 必须
-    // **蕴含**索引谓词，`archived_at IS NULL` 两边同形是最稳的写法。
-    //
-    // 实测（dev 库副本，30 会话）：加索引前 `SCAN sessions | USE TEMP B-TREE FOR ORDER BY`；
-    // 加索引后 `SCAN sessions USING INDEX idx_sessions_active`——**排序临时 B 树消失**，
-    // 按索引序直出。注意这条查询**没有等值约束**（列表要全量），故计划里的 `SCAN … USING
-    // INDEX` 是「按序扫索引」而非退化——判据是 B 树消失，不是 SCAN 字样消失（与票 2 三条
-    // 等值索引的判据形状不同，别照搬）。`listAllSessions()`（无过滤）计划不变，零回归。
+    // 历史条目：票 7 的「用户态删除 = 归档」模型已退役（ADR 0016），`idx_sessions_active`
+    // 已被 T1 迁移 DROP。这里只保留 checksum 冻结的原始 SQL，不再描述现行查询计划；
+    // 活跃列表现在的索引是 T1 的 `idx_sessions_live`（谓词 `deleted_at IS NULL`）。
     name: 'idx_sessions_active（活跃会话列表部分索引）',
     ticket: 'T7',
     sql: `CREATE INDEX IF NOT EXISTS idx_sessions_active ON sessions(updated_at DESC) WHERE archived_at IS NULL`,
@@ -1288,6 +1294,192 @@ ALTER TABLE review_parse_failures_rebuilt RENAME TO review_parse_failures`,
       PRIMARY KEY (execution_id, section_key)
     )`,
   },
+
+  // ── 票 A · 启动账本（server_boots）──────────────────────────────────────
+  // 每次 server 启动追加一行进程身份，补上「重启了没有」之外的另一半：**换成了哪一版
+  // 代码**。只追加、不更新/删除；消费面是 `query_db(table='server_boots')`。
+  //
+  // 类型口径：`git_dirty` 存 INTEGER 0/1（不存布尔文本），判据里的 `= 0` 才不会踩
+  // 类型；探测失败写 NULL（未知 ≠ 干净）。`started_at` 由写入层生成 ISO 毫秒 UTC
+  // （`repository/time.ts::nowIso`），故本表不带 `DEFAULT (datetime('now'))`（⑤-c）。
+  //
+  // 票号：店长派活单写的是 `ticket: 'A'`，但既有闸的票号形态是
+  // `^[A-Z]{1,4}-?\d+$`（`migrations.test.ts`），`'A'` 会被当场拒。按「不放宽断言」
+  // 的票面纪律，这里取 `'A-1'`（票 A 的第 1 条迁移），已在交付说明点名。
+  {
+    name: 'server_boots table (A 票启动账本)',
+    ticket: 'A-1',
+    sql: `CREATE TABLE IF NOT EXISTS server_boots (
+      boot_id TEXT PRIMARY KEY,
+      started_at TEXT NOT NULL,
+      pid INTEGER NOT NULL,
+      port INTEGER,
+      cwd TEXT,
+      module_file TEXT,
+      mode TEXT,
+      probe_mode INTEGER NOT NULL DEFAULT 0,
+      git_root TEXT,
+      git_sha TEXT,
+      git_dirty INTEGER,
+      dirty_summary TEXT,
+      db_file TEXT,
+      node_version TEXT
+    )`,
+  },
+
+  // ── T1 · 分组两轴模型（分组管收纳 + 回收站管删除；spec `session-groups-trash`）──
+  //
+  // **一条多语句迁移**：建表 + 唯一索引 + 两列 + 三条索引 + 退役旧索引 + 旧归档迁组。
+  // runner 把整条包在一个 `BEGIN IMMEDIATE` 里，任一句失败整体回滚（`db/index.ts`）。
+  //
+  // 归组数据迁移为什么也在这条里：它就是「旧归档 → 普通组『归档』」的同一件事，
+  // 拆成两条会留下「表建好了、数据没迁」的中间态窗口（进程在两条之间崩 ⇒ 下次启动
+  // 第二条照跑，但第一条已登记；拆分本身不增加可恢复性，只增加一个半成品态）。
+  //
+  // 时间口径：新列/新表一律 ISO 毫秒 UTC。`SQL_NOW_ISO` 是 SQL 侧此刻（条目正文被
+  // checksum 冻结，插不了 JS 值）；**绝不**拿它和秒级的 `sessions.created_at/updated_at`
+  // 同框比较——ISO 首位 `T` 恒大于秒级串的空格，比较会整片判反。
+  //
+  // **探针判据 = 整条效果是否已齐**：`ADD COLUMN` 没有 `IF NOT EXISTS`，一个「结构已齐
+  // 但台账无行」的库（人工 SQL 补过 / 台账上船前的历史遗留 / 测试夹具）若真执行会
+  // `duplicate column name` 永久拒启。探针只查**正向结构**（表、两列、四索引），刻意
+  // **不查** `idx_sessions_active` 是否已不存在：查它就是「负向效果」，会让结构已齐的库
+  // 因一条残留索引反复真执行、再撞 duplicate column。真实老库没有这些结构 ⇒ 探针 false
+  // ⇒ 真执行；台账有行的库在探针之前就按 checksum 跳过了。
+  {
+    name: 'session_groups 表 + sessions.group_id/deleted_at + 活跃索引替换（T1 分组两轴）',
+    ticket: 'T1',
+    sql: `CREATE TABLE IF NOT EXISTS session_groups (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      collapsed INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      deleted_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_session_groups_name_live
+      ON session_groups(name) WHERE deleted_at IS NULL;
+    ALTER TABLE sessions ADD COLUMN group_id TEXT
+      REFERENCES session_groups(id) ON DELETE SET NULL;
+    ALTER TABLE sessions ADD COLUMN deleted_at TEXT;
+    CREATE INDEX IF NOT EXISTS idx_sessions_group ON sessions(group_id);
+    CREATE INDEX IF NOT EXISTS idx_sessions_live
+      ON sessions(updated_at DESC) WHERE deleted_at IS NULL;
+    CREATE INDEX IF NOT EXISTS idx_sessions_trash
+      ON sessions(deleted_at) WHERE deleted_at IS NOT NULL;
+    DROP INDEX IF EXISTS idx_sessions_active;
+    INSERT OR IGNORE INTO session_groups (id, name, collapsed, created_at, updated_at)
+      SELECT 'legacy-archive', '归档', 1, ${SQL_NOW_ISO}, ${SQL_NOW_ISO}
+      WHERE EXISTS (SELECT 1 FROM sessions WHERE archived_at IS NOT NULL)
+        AND NOT EXISTS (
+          SELECT 1 FROM session_groups WHERE name = '归档' AND deleted_at IS NULL
+        );
+    UPDATE sessions
+       SET group_id = (
+         SELECT id FROM session_groups
+          WHERE name = '归档' AND deleted_at IS NULL
+          ORDER BY created_at, id LIMIT 1
+       )
+     WHERE archived_at IS NOT NULL
+       AND group_id IS NULL`,
+    verify: (db) =>
+      tableSql(db, 'session_groups') !== undefined &&
+      columnExists(db, 'sessions', 'group_id') &&
+      columnExists(db, 'sessions', 'deleted_at') &&
+      indexExists(db, 'ux_session_groups_name_live') &&
+      indexExists(db, 'idx_sessions_group') &&
+      indexExists(db, 'idx_sessions_live') &&
+      indexExists(db, 'idx_sessions_trash'),
+  },
+
+  // ── 票 TR-1 · trace 孤儿洞补齐（retrieval_events / spans 的 execution_id FK）──
+  //
+  // 问题：段四/段五两段流水表只以 `execution_id` **文本列**挂在执行上，没有 FK。父执行行
+  // 一删（`purgeMessageDependents` / 回退 / 清空会话都会删 `execution_logs`），这些子行
+  // 不会随删，只静默变孤儿。dev 库实测存量 85 条 events + 718 条 spans（时间跨度约两个月）。
+  //
+  // **为什么先删再重建、顺序固定**：`rebuildTable` 收尾会跑 `foreign_key_check(本表)`，
+  // 存量孤儿会让它拒建、server 直接拒启。故每条重建前必须有一条纯 SQL 的清孤儿条目。
+  // 两类孤儿都按「父执行已不存在」判定——retrieval_queries/candidates 与 span_llm 由既有
+  // 的 `ON DELETE CASCADE` 随父行删掉，本票不碰它们的定义。
+  //
+  // **为什么是 CASCADE 而不是 RESTRICT**：这两张表是**诊断流水**，不是业务实体。父执行
+  // 被删时「保留子行」没有语义（没有任何页面能回指进一个不存在的执行），而 RESTRICT 会给
+  // 既有删除路径新增一条阻塞边（删会话/回退/seed --reset 会从「删得掉」变成 500）。CASCADE
+  // 正是「trace 全链只需一条 DELETE execution_logs」的机制来源。
+  //
+  // **刻意不动**：`session_id` / `agent_id`（查询便利列，非本票）、`spans.parent_span_id`
+  // 的删除动作（自引用树内关系，NO ACTION 原样保留）、`purgeMessageDependents`（CASCADE 后
+  // 显式删是双保险，改它等于把两条删除路径绑在一起）。
+  //
+  // 索引正文直接取基线条目原文（`baselineEntrySql`）：重建 = DROP + RENAME，索引随旧表
+  // 消失，而建索引的迁移早已登记、不会重跑；抄一份正文就是同一批物体两份定义。
+  {
+    name: 'TR-1 清理 retrieval_events 孤儿（补 FK 前置）',
+    ticket: 'TR-1',
+    sql: `DELETE FROM retrieval_events
+ WHERE NOT EXISTS (SELECT 1 FROM execution_logs el WHERE el.id = retrieval_events.execution_id)`,
+  },
+  rebuildMigration({
+    name: 'rebuild retrieval_events（execution_id → execution_logs ON DELETE CASCADE）',
+    ticket: 'TR-1',
+    table: 'retrieval_events',
+    // 列序与基线形状逐字一致，唯一改动是 `execution_id` 的 REFERENCES 子句。
+    ddl: `CREATE TABLE IF NOT EXISTS retrieval_events (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      execution_id TEXT NOT NULL REFERENCES execution_logs(id) ON DELETE CASCADE,
+      session_id TEXT,
+      agent_id TEXT,
+      task_id TEXT,
+      created_at TEXT NOT NULL,
+      threshold_max_distance REAL NOT NULL,
+      param_top_k INTEGER NOT NULL,
+      param_probe_n INTEGER,
+      reason TEXT NOT NULL,
+      retrieval_ms INTEGER,
+      context_tokens INTEGER,
+      budget_tokens INTEGER,
+      truncated INTEGER,
+      param_pool_n INTEGER
+    );
+    ${baselineEntrySql('idx_retrieval_events_execution')};
+    ${baselineEntrySql('idx_retrieval_events_created')};
+    ${baselineEntrySql('idx_retrieval_events_task')}`,
+  }),
+  {
+    name: 'TR-1 清理 spans 孤儿（补 FK 前置）',
+    ticket: 'TR-1',
+    sql: `DELETE FROM spans
+ WHERE NOT EXISTS (SELECT 1 FROM execution_logs el WHERE el.id = spans.execution_id)`,
+  },
+  rebuildMigration({
+    name: 'rebuild spans（execution_id → execution_logs ON DELETE CASCADE）',
+    ticket: 'TR-1',
+    table: 'spans',
+    // 列序与基线形状逐字一致；`parent_span_id REFERENCES spans(span_id)` 原样保留
+    // （NO ACTION），只给 `execution_id` 补父执行 FK。
+    ddl: `CREATE TABLE IF NOT EXISTS spans (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      span_id TEXT NOT NULL UNIQUE,
+      parent_span_id TEXT REFERENCES spans(span_id),
+      chain_id TEXT,
+      execution_id TEXT NOT NULL REFERENCES execution_logs(id) ON DELETE CASCADE,
+      session_id TEXT,
+      agent_id TEXT,
+      name TEXT NOT NULL,
+      operation_name TEXT,
+      start_at TEXT NOT NULL,
+      duration_ms INTEGER NOT NULL,
+      status TEXT NOT NULL,
+      error_type TEXT,
+      error_message TEXT,
+      item_count INTEGER
+    );
+    ${baselineEntrySql('idx_spans_execution')};
+    ${baselineEntrySql('idx_spans_chain')};
+    ${baselineEntrySql('idx_spans_start')};
+    ${baselineEntrySql('idx_spans_name')}`,
+  }),
 ]
 
 /**

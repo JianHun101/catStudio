@@ -12,17 +12,21 @@ import {
   agents as agentsRepo,
   sessions as sessionsRepo,
   executionLogs as execLogsRepo,
+  serverBoots as serverBootsRepo,
 } from './db/repository/index.js'
 import { createSocketIO } from './connectors/socketio.js'
+import { runTrashPurge } from './trash-purge.js'
 import { replayStuckUserMessages, REPLAY_STUCK_WINDOW_MINUTES } from './execution/recovery.js'
 import { getExecutionBus } from './execution/registry.js'
 import { startOneBotOutbound } from './connectors/onebotOutbound.js'
 import { agentRoutes } from './routes/agents.js'
 import { sessionRoutes } from './routes/sessions.js'
+import { sessionGroupRoutes } from './routes/sessionGroups.js'
 import { messageRoutes } from './routes/messages.js'
 import { connectorRoutes } from './routes/connectors.js'
 import { configRoutes } from './routes/config.js'
 import { summaryConfigRoutes } from './routes/config-summary.js'
+import { retrievalConfigRoutes } from './routes/retrieval-config.js'
 import { internalRoutes } from './routes/internal.js'
 import { evalRoutes } from './routes/eval.js'
 import { ironLawRoutes } from './routes/iron-laws.js'
@@ -46,6 +50,8 @@ import { clearStaleShutdownRequest, startShutdownRequestWatcher } from './shutdo
 import { stopOllamaIfSpawned } from './llm/ollama.js'
 import { stopProxyIfSpawned } from './llm/cli-utils.js'
 import { messageOf } from './utils.js'
+import { collectBootInfo } from './boot-info.js'
+import { setRuntimeInstance } from './runtime-instance.js'
 
 const log = createLogger('server')
 
@@ -88,7 +94,7 @@ function resolveFlywheelTarget(): { root: string; script: string } | null {
  * 拉进能跑 TS 的运行时。
  */
 function spawnFlywheelScan(): void {
-  // 探针模式跳过（票 `docs/run/probe-no-resume/` 契约 ②「除嵌入 sidecar 外不 spawn」）：
+  // 探针模式跳过（票 `probe-no-resume` 契约 ②「除嵌入 sidecar 外不 spawn」）：
   // 它是**启动期唯一的非嵌入 spawn**，且形态与票面点名的危害同款——spawn 子进程 +
   // `cwd` 落在本工作树 + 写库（chunks 索引），只是不落 CLI 执行那一类。探针实例上
   // 索引无人消费（执行面已闸），留着它只换来「启动多拉一个 tsx + 一次嵌入」。
@@ -163,10 +169,43 @@ async function main(): Promise<void> {
   initRepository(getDb())
   log.info('database ready')
 
+  // 1.1 启动账本身份行（票 A · `server_boots`）
+  //
+  // 位置钉在 `initDb()` + `initRepository()` 之后、`listen` 之前：库与仓储都已就绪，
+  // 且「server 活着」与「账本可读」是同一件事（查询经运行中的 server 回传）。
+  //
+  // **探测/写入都不阻塞启动**：git 不可用由 `collectBootInfo` 内部 fail-soft 成 null；
+  // 入库失败只记 warn——账本是观测面，不该成为新的启动失败源。
+  // `module_file` 传 `import.meta.url` 反推的**真实模块路径**（不是 cwd）。
+  try {
+    const bootInfo = collectBootInfo(fileURLToPath(import.meta.url), { port: PORT })
+    const { bootId, startedAt } = serverBootsRepo.insertServerBoot(bootInfo)
+    // 票 B 契约 A：入库成功后立刻把**同一份**身份注册进进程内存（唯一写入点）。
+    // `startedAt` 取写入层返回的双值，不在此重取时间——重取会与落库行毫秒级分叉。
+    setRuntimeInstance({
+      bootId,
+      startedAt,
+      gitSha: bootInfo.git_sha,
+      gitDirty: bootInfo.git_dirty,
+    })
+    log.info('server boot', { boot_id: bootId, ...bootInfo })
+  } catch (err: any) {
+    log.warn('启动账本写入失败（不阻塞启动）', { error: messageOf(err) })
+  }
+
+  // 1.2 回收站到期清扫（T2；spec §2.3）：启动扫一次 + 每小时一次。
+  //
+  //     放在 `initRepository()` 之后、`listen` 之前：库就绪才可扫；失败只记日志、不阻塞
+  //     启动（回收站是旁路，不该成为新的启动失败源）。probe 模式在
+  //     `trashRepo.purgeExpiredTrash` 内部跳过（探针库是副本，清扫会真实删行）。
+  //     定时器句柄留给 shutdown 清理，防热启动/测试进程内重复计时器。
+  runTrashPurge('startup')
+  const trashPurgeTimer = setInterval(() => runTrashPurge('hourly'), 60 * 60 * 1000)
+
   // 1.5 启动时修复：将上一次异常退出遗留的 running 状态标记为 failed
   //     （参照 clowder-ai StartupReconciler）
   //
-  //     探针模式跳过（票 `docs/run/probe-no-resume/`）：这一步是恢复链的**前置**——
+  //     探针模式跳过（票 `probe-no-resume`）：这一步是恢复链的**前置**——
   //     它把 `running` 改写成 `failed/server_restart`，而那条记录正是
   //     `getInterruptedExecutions()` 的捞取面。恢复面整体已闸（见 `probe-mode.ts`），
   //     此处再闸一次是为了让探针实例**不动副本库这一行**：只闸恢复、不闸改写的话，
@@ -294,10 +333,12 @@ async function main(): Promise<void> {
   // REST API 路由
   await app.register(agentRoutes)
   await app.register(sessionRoutes)
+  await app.register(sessionGroupRoutes)
   await app.register(messageRoutes)
   await app.register(connectorRoutes)
   await app.register(configRoutes)
   await app.register(summaryConfigRoutes)
+  await app.register(retrievalConfigRoutes)
   await app.register(internalRoutes)
   await app.register(evalRoutes)
   await app.register(ironLawRoutes)
@@ -317,11 +358,12 @@ async function main(): Promise<void> {
   const stopOneBotOutbound = startOneBotOutbound()
 
   // W1 L1 聚合定时器：每小时跑一轮八口径聚合 + 滞回告警判定（同步函数，
-  // 失败不阻塞主流程——聚合器内部已 per-session 防御，外层再兜一层防崩溃）
+  // 失败不阻塞主流程——聚合结果不落会话、不广播，告警面由 /api/eval/l1-metrics
+  // 供给评估中心与全局横幅；外层兜一层防崩溃）
   const l1Timer = setInterval(
     () => {
       try {
-        runL1Aggregation(bus)
+        runL1Aggregation()
       } catch (err: any) {
         log.error('L1 aggregation crashed (non-blocking)', { error: err.message })
       }
@@ -330,7 +372,7 @@ async function main(): Promise<void> {
   )
   // 启动后立即跑一轮（不等首个整点，重启后状态机已清空、首轮即恢复判定基线）
   try {
-    runL1Aggregation(bus)
+    runL1Aggregation()
   } catch (err: any) {
     log.error('L1 initial aggregation failed (non-blocking)', { error: err.message })
   }
@@ -420,6 +462,8 @@ async function main(): Promise<void> {
     clearInterval(episodeTimer)
     // 静默丢重放定时器（同款防重复定时器）
     clearInterval(replayTimer)
+    // 回收站到期清扫定时器（T2 同款防重复定时器）
+    clearInterval(trashPurgeTimer)
     io.close()
     await app.close()
     // 清理自己 spawn 的常驻子进程（llama-server / ollama serve / codex-proxy）——

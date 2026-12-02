@@ -1,4 +1,10 @@
-import type { ExecutionMeta } from '@cat-study/shared'
+import type {
+  ExecutionMeta,
+  Message,
+  SessionConfig,
+  SessionGroup as SharedSessionGroup,
+  TrashEntry as SharedTrashEntry,
+} from '@cat-study/shared'
 
 const BASE = '/api'
 const DEFAULT_TIMEOUT = 10_000 // 10s，确保重试循环能推进
@@ -83,6 +89,18 @@ export interface MemoryRefsEntry {
   /** 代码字面量（围栏 / 内联码）内的号——诊断列，**前端不渲染**（见 server `citationMarkers.ts`） */
   markersInCode: number[]
 }
+
+/**
+ * 分组实体（契约：`docs/plans/session-groups-trash.md` §3.1）。T1 落地后直接用 shared 的
+ * 类型，不再保留第二份「过渡类型」——字段漂移的窗口就此关闭。
+ */
+export type SessionGroup = SharedSessionGroup
+
+/** 会话 + 所属分组（T1 起 `SessionConfig.groupId` 已是 `string | null`）。 */
+export type GroupedSession = SessionConfig
+
+/** 回收站条目（契约 `docs/plans/session-groups-trash.md` §3.1；shared 是唯一真相源）。 */
+export type TrashEntry = SharedTrashEntry
 
 /** 连接器绑定行——后端 snake_case 原样返回（routes/connectors.ts，无 camelCase 转换） */
 export interface ConnectorBinding {
@@ -293,7 +311,13 @@ export interface RetrievalReport {
   liveDocs: number
   rotten: number
   indexFreshness: { checked: number; stale: number }
-  params: { topK: number; maxDistance: number; probeN: number }
+  /** `topKSource` 是 2026-11 起新增的来源读数；旧报告 JSON 没有该字段 ⇒ 可选 */
+  params: {
+    topK: number
+    maxDistance: number
+    probeN: number
+    topKSource?: 'settings' | 'env' | 'default'
+  }
   /** `handshaked` 是**加工后的布尔**，不是端口号本身——端口每跑一变，落进产物就破 B1
    *  （见跑批脚本 `reportCtx.embed` 的注释）。布尔承载「这次跑批有没有握手到 sidecar」
    *  这个信号（md 侧渲染它）；**界面只消费上面的 `model` / `dim`**，端口号没有消费方。
@@ -312,8 +336,56 @@ export interface RetrievalReport {
 // ─── P1 链路视图（GET /eval/l1-metrics + GET /eval/chains，契约由 P1-A 冻结在字段级）──
 // 两条响应均为**平铺**（无 `ok` 外壳）——与上方 E4-A 的 `{ ok, … }` 不同，照契约读顶层字段。
 
+/** 评估告警字段（settings 表 `eval_alert_config` 的 key 集合） */
+export type EvalAlertField =
+  'successRate' | 'timeoutRate' | 'reworkRate' | 'minExecutions' | 'minVerdicts'
+
+/** 评估告警配置（三条告警线是小数，0.3 = 30%；两个门限是条数整数） */
+export interface EvalAlertConfig {
+  successRate: number
+  timeoutRate: number
+  reworkRate: number
+  minExecutions: number
+  minVerdicts: number
+}
+
+/** GET/POST /api/config/eval-alert 响应：source 是每字段生效来源（settings 优先、env 兜底） */
+export interface EvalAlertConfigResponse {
+  ok: boolean
+  config: EvalAlertConfig
+  source: Record<EvalAlertField, 'settings' | 'env'>
+}
+
+/** 检索 topK 的生效来源（settings 表 `memory_top_k` > `MEMORY_TOP_K` > 默认 3） */
+export type RetrievalTopKSource = 'settings' | 'env' | 'default'
+
+/** GET /api/config/retrieval 响应：生效 topK + 来源 + 回落/默认读数 */
+export interface RetrievalConfig {
+  topK: number
+  topKSource: RetrievalTopKSource
+  /** env 读数（未设置 / 空串 / 坏值 ⇒ null） */
+  envTopK: number | null
+  defaultTopK: number
+  /** 距离阈值只读回显（本票不开放配置） */
+  maxDistance: number
+}
+
+/** POST/DELETE /api/config/retrieval 响应（带 ok 外壳） */
+export interface RetrievalConfigResponse extends RetrievalConfig {
+  ok: true
+}
+
+/** 一条破线 / 样本不足读数（服务端 `ThresholdBreach` 原样） */
+export interface ThresholdBreach {
+  key: 'successRate' | 'timeoutRate' | 'reworkRate'
+  value: number
+  threshold: number
+  text: string
+}
+
 /** L1 八口径（服务端 `aggregateMetrics()` 原样）。`avgLatencyMs` 为 null = 窗口内无 completed
- *  样本（或 latency 采集修复前的存量窗口）。「无数据」≠「0」，展示端必须区分。 */
+ *  样本（或 latency 采集修复前的存量窗口）。「无数据」≠「0」，展示端必须区分。
+ *  `breaches` / `insufficient` 由服务端分档，前端不重算。 */
 export interface EvalL1Metrics {
   windowDays: number
   successRate: number
@@ -325,6 +397,11 @@ export interface EvalL1Metrics {
   parseFailureRate: number
   infraFailures: number
   sampleTotal: number
+  /** 审查判词样本量（返工率分母） */
+  verdictTotal: number
+  thresholds: EvalAlertConfig
+  breaches: ThresholdBreach[]
+  insufficient: ThresholdBreach[]
 }
 
 /** 卡点标记（P1 裁决：四值互不排斥、全标不筛选——先看到真实分布再定阈值） */
@@ -598,6 +675,18 @@ export interface ExecutionDetailResponse {
   } | null
 }
 
+/**
+ * 右栏历史面板的日期索引（`GET /api/sessions/:id/messages/facets`）。
+ *
+ * `date` / `month` 是**按 tzOffset 换算后**的本地日期，前端直接展示，不再二次换算；
+ * `total` 含 system（人看的历史视图不排除运维通告）。
+ */
+export interface SessionMessageFacets {
+  total: number
+  days: Array<{ date: string; count: number }>
+  months: Array<{ month: string }>
+}
+
 export const api = {
   // Agents
   getAgents: () => request<any[]>('/agents'),
@@ -651,9 +740,8 @@ export const api = {
   },
 
   // Sessions
-  /** 会话列表（默认只回活跃；`includeArchived` = 「显示已归档」开关，spec §4.1） */
-  getSessions: (includeArchived = false) =>
-    request<any[]>(`/sessions${includeArchived ? '?includeArchived=1' : ''}`),
+  /** 会话列表（未删除；归档面已退役，无兼容参数） */
+  getSessions: () => request<any[]>('/sessions'),
 
   getSession: (id: string) => request<any>(`/sessions/${id}`),
 
@@ -675,10 +763,66 @@ export const api = {
 
   deleteSession: (id: string) => request<any>(`/sessions/${id}`, { method: 'DELETE' }),
 
-  // 归档（用户态「删除」的替代形态：数据全留，只从默认列表隐藏）
-  archiveSession: (id: string) => request<any>(`/sessions/${id}/archive`, { method: 'POST' }),
+  // ─── 分组（会话管理 v2，T3）───────────────────────────────────────────
+  // 契约：`docs/plans/session-groups-trash.md` §3.2。移动会话复用既有
+  // `PATCH /sessions/:id`（只多一个 `groupId` 字段），不另开端点。
+  getSessionGroups: () => request<{ groups: SessionGroup[] }>('/session-groups'),
 
-  unarchiveSession: (id: string) => request<any>(`/sessions/${id}/unarchive`, { method: 'POST' }),
+  createSessionGroup: (name: string) =>
+    request<SessionGroup>('/session-groups', {
+      method: 'POST',
+      body: JSON.stringify({ name }),
+    }),
+
+  updateSessionGroup: (id: string, data: { name?: string; collapsed?: boolean }) =>
+    request<SessionGroup>(`/session-groups/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(data),
+    }),
+
+  /** 不带 `withSessions` = 仅解散（组行消失、会话回未分组）；带 = 组与同批会话一起进回收站。 */
+  deleteSessionGroup: (id: string, withSessions = false) =>
+    request<{ mode: 'dissolve' | 'trash'; id: string }>(
+      `/session-groups/${id}${withSessions ? '?withSessions=1' : ''}`,
+      { method: 'DELETE' }
+    ),
+
+  /** 会话归组（`groupId=null` = 回未分组）。服务端不该改 `updated_at`，前端也不重排。 */
+  moveSessionToGroup: (sessionId: string, groupId: string | null) =>
+    request<GroupedSession>(`/sessions/${sessionId}`, {
+      method: 'PATCH',
+      body: JSON.stringify({ groupId }),
+    }),
+
+  // ─── 回收站（会话管理 v2，T4）────────────────────────────────────────
+  // 契约：`docs/plans/session-groups-trash.md` §3.2。条目粒度 = 删除动作粒度：
+  // `kind:'group'` 的成员只能走组级恢复/清除（单条接口对它们返回 409）。
+  /** 未过期条目（服务端 `deleted_at DESC`，`daysLeft`/`purgeAfter` 都由服务端算）。 */
+  getTrash: () => request<{ entries: TrashEntry[] }>('/sessions/trash'),
+
+  /** 恢复单条（原组已删 → 返回 `groupId=null`）。 */
+  restoreSession: (id: string) =>
+    request<{ session: SessionConfig; groupId: string | null }>(`/sessions/${id}/restore`, {
+      method: 'POST',
+    }),
+
+  /** 彻底删除单条（只接受回收站里的会话；活会话 409）。 */
+  purgeSession: (id: string) =>
+    request<{ id: string }>(`/sessions/${id}/purge`, { method: 'DELETE' }),
+
+  /** 恢复整组（只清与组同批的会话；同名活组存在时服务端会先改名）。 */
+  restoreSessionGroup: (id: string) =>
+    request<{ group: SessionGroup; sessions: SessionConfig[] }>(`/session-groups/${id}/restore`, {
+      method: 'POST',
+    }),
+
+  /** 彻底删除已删组 + 同批会话（组行未清成 → 500 `GROUP_PURGE_INCOMPLETE`）。 */
+  purgeSessionGroup: (id: string) =>
+    request<{ id: string }>(`/session-groups/${id}/purge`, { method: 'DELETE' }),
+
+  /** 清空回收站（含过期未扫条目）。 */
+  emptyTrash: () =>
+    request<{ purged: { groups: number; sessions: number } }>('/trash', { method: 'DELETE' }),
 
   clearSessionMessages: (id: string) =>
     request<any>(`/sessions/${id}/messages`, { method: 'DELETE' }),
@@ -693,6 +837,79 @@ export const api = {
 
   markSessionRead: (id: string) =>
     request<{ ok: boolean }>(`/sessions/${id}/read`, { method: 'POST' }),
+
+  // 会话历史翻页（懒加载更早消息）：`before` 是排他消息 id 游标，返回**严格早于**它的一批。
+  // wire 形状与既有 GET /sessions/:id/messages 一致（DESC 数组）；前插所需的 ASC 反转由调用方做。
+  // `from`/`to` 是 created_at 时间窗（右栏历史面板按日浏览时用），服务端按整秒含入归一。
+  getSessionMessages: (
+    id: string,
+    opts: { before?: string; limit?: number; from?: string; to?: string } = {}
+  ) => {
+    const q = new URLSearchParams()
+    if (opts.before) q.set('before', opts.before)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.from) q.set('from', opts.from)
+    if (opts.to) q.set('to', opts.to)
+    const query = q.toString()
+    return request<Message[]>(`/sessions/${id}/messages${query ? `?${query}` : ''}`)
+  },
+
+  // 右栏历史面板的日期索引：哪些天/月有消息、各多少条（`tzOffset` = 分钟，东八区 480）。
+  // 分组由服务端按偏移换算后做——前端拿到的 date 就是本地日期，不再二次换算。
+  getSessionMessageFacets: (id: string, tzOffset: number) =>
+    request<SessionMessageFacets>(
+      `/sessions/${id}/messages/facets?tzOffset=${encodeURIComponent(String(tzOffset))}`
+    ),
+
+  // 右栏历史面板的**默认列表**（无搜索词）：与 `/messages` 不同，`role` 缺省时含 system
+  // （人看的历史视图是全貌），并返回 `total`（列表与 total 同一 WHERE）。
+  // `role=user|agent` 时过滤与 total 都下推服务端，前端不再二次过滤。
+  getSessionBrowseMessages: (
+    id: string,
+    opts: {
+      before?: string
+      limit?: number
+      from?: string
+      to?: string
+      role?: 'user' | 'agent'
+    } = {}
+  ) => {
+    const q = new URLSearchParams()
+    if (opts.before) q.set('before', opts.before)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.from) q.set('from', opts.from)
+    if (opts.to) q.set('to', opts.to)
+    if (opts.role) q.set('role', opts.role)
+    const query = q.toString()
+    return request<{ rows: Message[]; total: number }>(
+      `/sessions/${id}/messages/browse${query ? `?${query}` : ''}`
+    )
+  },
+
+  // 右栏历史面板的全文搜索：`q` 必填（服务端校验 trim 非空、≤200），rows 投影与 /messages 逐字一致，
+  // `total` 是匹配总数（不受 before/limit 影响，用于「更多」判断）；`role` 与列表同一口径。
+  searchSessionMessages: (
+    id: string,
+    opts: {
+      q: string
+      limit?: number
+      before?: string
+      from?: string
+      to?: string
+      role?: 'user' | 'agent'
+    }
+  ) => {
+    const q = new URLSearchParams()
+    q.set('q', opts.q)
+    if (opts.limit !== undefined) q.set('limit', String(opts.limit))
+    if (opts.before) q.set('before', opts.before)
+    if (opts.from) q.set('from', opts.from)
+    if (opts.to) q.set('to', opts.to)
+    if (opts.role) q.set('role', opts.role)
+    return request<{ rows: Message[]; total: number }>(
+      `/sessions/${id}/messages/search?${q.toString()}`
+    )
+  },
 
   // 执行元数据（气泡 footer 耗时/token 的落库稳定数据源——execution_logs.message_id 关联回复消息，
   // GET /api/sessions/:id/executions，camelCase 由 server 转换；空 session 返回 { executions: [] }）
@@ -781,6 +998,29 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(data),
     }),
+
+  // 评估告警阈值（GET/POST /api/config/eval-alert——settings 表优先、env 兜底；
+  // 保存后下一轮聚合生效，无需重启。告警线传小数，不做隐式百分比换算）
+  getEvalAlertConfig: () => request<EvalAlertConfigResponse>('/config/eval-alert'),
+
+  saveEvalAlertConfig: (partial: Partial<EvalAlertConfig>) =>
+    request<EvalAlertConfigResponse>('/config/eval-alert', {
+      method: 'POST',
+      body: JSON.stringify(partial),
+    }),
+
+  // 检索配置（GET/POST/DELETE /api/config/retrieval——settings 表优先、env 回落、默认 3；
+  // 保存/恢复后下一轮检索立即生效，无需重启。只开放 topK，maxDistance 只读回显）
+  getRetrievalConfig: () => request<RetrievalConfig>('/config/retrieval'),
+
+  saveRetrievalConfig: (topK: number) =>
+    request<RetrievalConfigResponse>('/config/retrieval', {
+      method: 'POST',
+      body: JSON.stringify({ topK }),
+    }),
+
+  resetRetrievalConfig: () =>
+    request<RetrievalConfigResponse>('/config/retrieval', { method: 'DELETE' }),
 
   // 铁律读写（GET/POST /api/iron-laws——settings 表优先、常量兜底；编辑后下一轮回复立即生效）
   getIronLaws: () => request<IronLaws>('/iron-laws'),

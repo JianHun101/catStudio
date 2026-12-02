@@ -23,6 +23,18 @@
         --bg-hover: #2c2722; /* 悬停 */
         --bg-raised: #312b25; /* 浮起 — 弹窗背景 */
 
+        /* B·改：三栏底色分层（轨道 → 会话栏 → 主区，明度三档；边界只靠色差，无结构线）。
+           不复用 --bg-deep/--bg-base 表达三档——那两个 token 已被全站多处消费，改值会牵连别处。 */
+        --bg-menu: #0d0b09; /* 轨道（最暗） */
+        --bg-session: #1a1611; /* 会话栏（居中） */
+        --bg-paper: #14110e; /* 主区（纸面） */
+
+        /* B·改：线的三档 alpha —— 结构线 = 0 条（不设 token）；分区线 / 交互线 / 交互线状态档。
+           同一 alpha 不得跨语义层级复用（归不了档的线一律删）。 */
+        --line-partition: rgba(230, 221, 208, 0.08); /* 分区线：同栏内语义不同的两块 */
+        --line-interactive: rgba(230, 221, 208, 0.16); /* 交互线：输入框 / 可折叠块边界 / 焦点环 */
+        --line-interactive-strong: rgba(230, 221, 208, 0.26); /* 交互线的 hover / 聚焦状态档 */
+
         /* Borders */
         --border-subtle: #292420; /* 隐式分隔 */
         --border-default: #3a332c; /* 卡片边框 */
@@ -106,6 +118,16 @@
         --bg-surface: #ffffff;
         --bg-hover: #e8dfd2;
         --bg-raised: #f5efe5;
+
+        /* B·改：三栏底色分层（同深色主题语义，浅色方向：轨道最深 → 主区最亮） */
+        --bg-menu: #e5d9c8; /* 轨道（最暗） */
+        --bg-session: #f1eae0; /* 会话栏（居中） */
+        --bg-paper: #fbf8f2; /* 主区（纸面） */
+
+        /* B·改：线的三档 alpha（结构线 = 0 条；分区线 / 交互线 / 交互线状态档） */
+        --line-partition: rgba(60, 48, 40, 0.08); /* 分区线 */
+        --line-interactive: rgba(60, 48, 40, 0.16); /* 交互线 */
+        --line-interactive-strong: rgba(60, 48, 40, 0.24); /* 交互线的 hover / 聚焦状态档 */
 
         /* Borders */
         --border-subtle: #e0d6c7;
@@ -209,23 +231,48 @@
 
       /* Firefox — scrollbar-width is NOT inherited, must be on
          the actual scrolling element. scrollbar-color IS
-         inherited, so it stays on html as a global default. */
-      .chat-messages-wrapper,
-      .session-items,
-      .agent-cards,
-      .collapsed-sessions,
-      .collapsed-agents,
-      .modal,
-      .panel-inner,
-      .mention-dropdown {
-        scrollbar-width: thin;
-        scrollbar-color: var(--border-table) transparent;
+         inherited, so it stays on html as a global default.
+
+         Chromium 121+ 一旦接受 scrollbar-width / scrollbar-color 就切到标准滚动条，
+         会忽略整套 ::-webkit-scrollbar-*（箭头按钮随之回来）。selector() 判定：
+         Chromium 支持 ::-webkit-scrollbar → 不进此块；Firefox 不支持 → 进。 */
+      @supports not (selector(::-webkit-scrollbar)) {
+        .chat-messages-wrapper,
+        .agent-cards,
+        .collapsed-sessions,
+        .collapsed-agents,
+        .modal,
+        .panel-inner,
+        .mention-dropdown {
+          scrollbar-width: thin;
+          scrollbar-color: var(--border-table) transparent;
+        }
+
+        /* 会话列表：滑块默认透明，指针进入列表才显色。用 background-color
+           （不写 background 简写），避免覆盖 background-clip / border。
+           显隐只改颜色、不改布局声明；WebKit 的 10px 轨道声明在下方全局块
+           （实际宽度由浏览器按 scrollbar-color / scrollbar-width 决定）。 */
+        .session-items {
+          scrollbar-width: thin;
+          scrollbar-color: transparent transparent;
+        }
+
+        .session-items:hover {
+          scrollbar-color: var(--border-table) transparent;
+        }
       }
 
       /* WebKit */
       ::-webkit-scrollbar {
         width: 10px;
         height: 10px;
+      }
+
+      /* 去掉滚动条两端的箭头按钮：默认会渲染一对方块，纯视觉噪音 */
+      ::-webkit-scrollbar-button {
+        display: none;
+        width: 0;
+        height: 0;
       }
 
       ::-webkit-scrollbar-track {
@@ -242,6 +289,14 @@
       ::-webkit-scrollbar-thumb:hover {
         background: var(--text-muted);
         border-width: 1px;
+      }
+
+      .session-items::-webkit-scrollbar-thumb {
+        background-color: transparent;
+      }
+
+      .session-items:hover::-webkit-scrollbar-thumb {
+        background-color: var(--border-table);
       }
 
       ::-webkit-scrollbar-corner {

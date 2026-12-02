@@ -64,6 +64,7 @@ import {
   countReadySummaries,
   lastReadySummary,
   buildSummaryBlockMessage,
+  buildFoldNotice,
   applySummaryReplace,
   SUMMARY_KEEP_RECENT,
   SUMMARY_MIN_TOKENS,
@@ -78,13 +79,15 @@ import {
   resolveRolePlaceholders,
   buildDynamicHints,
   buildSkillDirectorySection,
+  buildRuntimeSelfCheck,
 } from './hints.js'
+import { getRuntimeInstance } from '../runtime-instance.js'
 import type { EngineBus, HandoffBus } from './bus.js'
 import type { EngineState } from './state.js'
 
 const log = createLogger('socketio')
 
-/** 运行时长心跳间隔（从 socketio.ts 随迁；headless 黑盒可观测性） */
+/** 运行时长心跳间隔（从 socketio.ts 随迁；覆盖首个 chunk 到达前的静默期 / 非流式路径 / A2A） */
 const HEARTBEAT_INTERVAL_MS = 10_000
 
 /** 工具 input/output 落库单值截断上限（字符）——只防爆存储，工具名/状态恒全量可查 */
@@ -100,6 +103,23 @@ const MAX_TOOL_IO_CHARS = 4000
  */
 export const TASK_HISTORY_MAX_MESSAGES = 30
 export const TASK_HISTORY_BUDGET_TOKENS = 12_000
+
+/**
+ * 摘要生成结果的边界元数据 → `compressed_summaries` 条目的补丁字段。
+ * 无边界（会话无消息）时不写这些键，避免用 undefined 覆盖旧值。
+ */
+function summaryBoundaryPatch(generated: {
+  coveredToId: string | null
+  coveredToAt: string | null
+  coveredCount: number
+}): { coveredToId?: string; coveredToAt?: string; coveredCount?: number } {
+  if (!generated.coveredToId) return {}
+  return {
+    coveredToId: generated.coveredToId,
+    coveredToAt: generated.coveredToAt ?? undefined,
+    coveredCount: generated.coveredCount,
+  }
+}
 
 /**
  * 同锚历史截取（纯函数，T-G 验收④）——时间正序进、时间正序出。
@@ -221,6 +241,25 @@ function findRunningExecutionId(
 }
 
 /**
+ * 唤醒自检的锚点取数（票 B 契约 B / 验收 A7）——查询失败一律 `null`，**不冒泡**。
+ *
+ * `null` 会让 `buildRuntimeSelfCheck` 走「无法判定」档：自检行是常驻证据，
+ * 不能反过来成为执行失败源。失败不静默，留一条 warn。
+ */
+function resolveLastOwnMessageAt(sessionId: string, agentId: string): string | null {
+  try {
+    return messagesRepo.getLastAgentMessageAt(sessionId, agentId)
+  } catch (err: any) {
+    log.warn('运行自检锚点查询失败（退化为无法判定档，不影响本轮回复）', {
+      sessionId,
+      agentId,
+      error: err?.message,
+    })
+    return null
+  }
+}
+
+/**
  * 检索流水落盘（P2 / R1）——**三处口径与既有代码逐字同源**，不是重新推导：
  *
  * · `taskId` = `triggerMsg.taskId || traceId`：与写回复消息那一行
@@ -276,7 +315,8 @@ export function recordRetrievalTrace(args: {
       agentId: args.agentId,
       taskId: args.taskId,
       createdAt: new Date().toISOString(),
-      // 参数快照：有 stats 就取同一趟读到的值；超时/抛错路径无 stats，现读 env
+      // 参数快照：有 stats 就取同一趟读到的值；超时/抛错路径无 stats，现读生效配置
+      // （settings > env > 默认，单一来源 `currentRetrievalParams`）
       thresholdMaxDistance: stats?.thresholdMaxDistance ?? params.maxDistance,
       paramTopK: stats?.paramTopK ?? params.topK,
       paramProbeN: stats?.paramProbeN ?? params.probeN,
@@ -309,7 +349,7 @@ export function recordRetrievalTrace(args: {
  * prompt 快照的**节键**（值域闭集）——前端按它逐节拉正文
  * （`GET /api/eval/prompt-section?key=`），故键一旦发布就是契约，改键 = 改 API。
  *
- * 分节口径 = **注入面的一次切分**，八节互不重叠、并集 = `llmMessages[0].content`
+ * 分节口径 = **注入面的一次切分**，九节互不重叠、并集 = `llmMessages[0].content`
  * 的构成成分 + 若干独立 system/消息块。刻意**不含对话消息**：正文即对话区，
  * 再快照一份是纯冗余（消息面由 `context_decisions` 逐条承载）。
  */
@@ -322,6 +362,7 @@ export const TRACE_SECTION_KEYS = {
   runningSummary: 'running_summary',
   memory: 'memory',
   knowledge: 'knowledge',
+  runtimeSelfCheck: 'runtime_self_check',
 } as const
 
 /** 节键 → 展示名。前端不硬编码中文（改文案不必动前端），由读口随清单下发 */
@@ -334,6 +375,7 @@ const TRACE_SECTION_LABELS: Record<string, string> = {
   [TRACE_SECTION_KEYS.runningSummary]: '增量摘要（交接续跑）',
   [TRACE_SECTION_KEYS.memory]: '相关记忆',
   [TRACE_SECTION_KEYS.knowledge]: '知识库',
+  [TRACE_SECTION_KEYS.runtimeSelfCheck]: '唤醒自检',
 }
 
 /** 节键的**展示序**（= 它在 prompt 里的位置序，非字母序） */
@@ -346,6 +388,7 @@ const TRACE_SECTION_ORDER: string[] = [
   TRACE_SECTION_KEYS.runningSummary,
   TRACE_SECTION_KEYS.memory,
   TRACE_SECTION_KEYS.knowledge,
+  TRACE_SECTION_KEYS.runtimeSelfCheck,
 ]
 
 /** 组装一节的写口输入（空串 → `empty`，调用方只需给原文） */
@@ -611,14 +654,26 @@ export async function runAgentReply(
   // 长会话消息超阈值时把旧消息压成摘要块（保留最近 10 条/30k 双保险），
   // 替代「超预算直接丢消息」的截断——压缩优先于截断，替换后仍超预算才走截断。
   // 0.60 预压缩异步生成（本轮零阻塞，下一轮构建消费）；0.75 强制同步生成（本轮生效）。
-  // 压缩只是延迟交接不是取消交接：达 SUMMARY_COMPRESS_LIMIT 上限后走既有 handoff/截断。
+  // 折叠**永不停止**：SUMMARY_COMPRESS_LIMIT 是「保留块数」上限（有界存储），不是
+  // 生成次数上限——超限丢最旧一块、继续生成新块，prompt 里始终是「一块摘要 + 最近 N 条」。
+  // 交接退化为异常兜底：摘要生成连续失败（无摘要可替换）、或注入记忆/知识库后真实
+  // prompt 仍超预算时，才走既有 handoff/截断。
   const summaryReplaceEnabled = process.env.SUMMARY_REPLACE_HISTORY !== '0'
   let messagesForTruncation: typeof relevantMessages = relevantMessages
   let summaryBlockMsg: LLMMessage | null = null
+  // 摘要生成**失败**（无 key / 空结果 / 抛错）标记：只有「确实发生截断」时才据此
+  // 注入降级标记；未发生截断不注入（契约 A2b：不许假报）。
+  let summaryFailure = false
   if (summaryReplaceEnabled && preTruncationTokens >= SUMMARY_MIN_TOKENS) {
     const maxTokens = parseInt(process.env.MAX_CONTEXT_TOKENS || '128000', 10)
     const ratio = preTruncationTokens / maxTokens
-    const compressLimit = parseInt(process.env.SUMMARY_COMPRESS_LIMIT || '3', 10)
+    // SUMMARY_COMPRESS_LIMIT = 数组**保留条数**上限（不是生成次数上限）；下限钉 1。
+    // 0 若不被夹会裁空数组（下一轮退回全量重读）；keep=1 时先裁后生成会让
+    // `generateFullSummary` 读不到 `lastReadySummary`、退化为每次全量重读
+    // （代价详见 `trimCompressedSummaries` docstring）。
+    // 解析：非数字回落 3；0/负数取下限 1（旧写法 `|| 3` 会把显式的 0 静默吃成 3）。
+    const rawCompressLimit = parseInt(process.env.SUMMARY_COMPRESS_LIMIT ?? '3', 10)
+    const compressLimit = Number.isFinite(rawCompressLimit) ? Math.max(1, rawCompressLimit) : 3
     const entries = parseCompressedSummaries(sessionsRepo.getCompressedSummaries(sessionId))
     const readyCount = countReadySummaries(entries)
     const ready = lastReadySummary(entries)
@@ -629,11 +684,18 @@ export async function runAgentReply(
       ready != null &&
       (typeof ready.coveredThrough !== 'number' ||
         messagesRepo.countBySession(sessionId) - ready.coveredThrough > SUMMARY_KEEP_RECENT - 1)
-    if (readyCount < compressLimit && ratio >= SUMMARY_PRE_COMPRESS_RATIO) {
+    if (ratio >= SUMMARY_PRE_COMPRESS_RATIO) {
       if (ready && !coverageGap) {
         // 消费既有就绪块——块覆盖到生成时点全部消息、保留窗口容得下新增 → 零 LLM 调用
         messagesForTruncation = applySummaryReplace(relevantMessages, ready.content).kept
-        summaryBlockMsg = buildSummaryBlockMessage(ready.content)
+        summaryBlockMsg = buildSummaryBlockMessage(
+          ready.content,
+          buildFoldNotice({
+            sessionId,
+            coveredToId: ready.coveredToId,
+            coveredToAt: ready.coveredToAt,
+          })
+        )
         log.info('summary replace: consumed ready block', {
           traceId,
           agentId: agent.id,
@@ -652,24 +714,39 @@ export async function runAgentReply(
           content: '',
           coveredThrough: messagesRepo.countBySession(sessionId),
         })
+        // 有界存储：先裁到保留上限再生成——刚 append 的 pending 在末尾，必被保住
+        sessionsRepo.trimCompressedSummaries(sessionId, compressLimit)
         try {
-          const summary = await generateFullSummary(sessionId, SUMMARY_BLOCK_TOKENS)
-          if (summary) {
+          const generated = await generateFullSummary(sessionId, SUMMARY_BLOCK_TOKENS)
+          if (generated.summary) {
             sessionsRepo.updateCompressedSummary(sessionId, entryId, {
-              tokenCount: estimateTokens(summary),
-              content: summary,
+              tokenCount: estimateTokens(generated.summary),
+              content: generated.summary,
+              ...summaryBoundaryPatch(generated),
             })
-            messagesForTruncation = applySummaryReplace(relevantMessages, summary).kept
-            summaryBlockMsg = buildSummaryBlockMessage(summary)
+            // 观测值按**裁剪后**重新计数：trim 可能刚丢弃最旧块，readyCount + 1 会高报
+            const totalCompressed = countReadySummaries(
+              parseCompressedSummaries(sessionsRepo.getCompressedSummaries(sessionId))
+            )
+            messagesForTruncation = applySummaryReplace(relevantMessages, generated.summary).kept
+            summaryBlockMsg = buildSummaryBlockMessage(
+              generated.summary,
+              buildFoldNotice({
+                sessionId,
+                coveredToId: generated.coveredToId,
+                coveredToAt: generated.coveredToAt,
+              })
+            )
             log.info('summary replace: sync generated', {
               traceId,
               agentId: agent.id,
               sessionId,
-              summaryTokens: estimateTokens(summary),
-              totalCompressed: readyCount + 1,
+              summaryTokens: estimateTokens(generated.summary),
+              totalCompressed,
             })
           } else {
             // 无 key / 空摘要：降级普通截断 + 留痕（不阻塞主流程）
+            summaryFailure = true
             log.warn('summary replace skipped (no summary generated), fallback to truncation', {
               traceId,
               agentId: agent.id,
@@ -677,6 +754,7 @@ export async function runAgentReply(
             })
           }
         } catch (err: any) {
+          summaryFailure = true
           log.warn('summary replace sync failed, fallback to truncation', {
             traceId,
             agentId: agent.id,
@@ -694,9 +772,11 @@ export async function runAgentReply(
           content: '',
           coveredThrough: messagesRepo.countBySession(sessionId),
         })
+        // 有界存储：同同步路径——pending 在末尾必被保住，超限只丢最旧的就绪块
+        sessionsRepo.trimCompressedSummaries(sessionId, compressLimit)
         generateFullSummary(sessionId, SUMMARY_BLOCK_TOKENS)
-          .then((summary) => {
-            if (!summary) {
+          .then((generated) => {
+            if (!generated.summary) {
               log.warn('summary replace async skipped (no summary generated)', {
                 traceId,
                 agentId: agent.id,
@@ -704,15 +784,29 @@ export async function runAgentReply(
               })
               return
             }
-            sessionsRepo.updateCompressedSummary(sessionId, entryId, {
-              tokenCount: estimateTokens(summary),
-              content: summary,
+            const updated = sessionsRepo.updateCompressedSummary(sessionId, entryId, {
+              tokenCount: estimateTokens(generated.summary),
+              content: generated.summary,
+              ...summaryBoundaryPatch(generated),
             })
+            if (!updated) {
+              // 条目已被后续 append + trim 裁掉（keep 小 + 生成慢）：生成成功但没落库，
+              // 不能打 completed 谎报（D-3 审查 P3-5）。
+              log.warn(
+                'summary replace async skipped (pending not persisted: trimmed or write failed)',
+                {
+                  traceId,
+                  agentId: agent.id,
+                  sessionId,
+                }
+              )
+              return
+            }
             log.info('summary replace async completed', {
               traceId,
               agentId: agent.id,
               sessionId,
-              summaryTokens: estimateTokens(summary),
+              summaryTokens: estimateTokens(generated.summary),
             })
           })
           .catch((err: any) => {
@@ -756,6 +850,20 @@ export async function runAgentReply(
     truncatedMessages.push(messagesForTruncation[i])
   }
   truncatedMessages.reverse() // 恢复时间正序
+  // 降级标记（A2b）：摘要**确实失败**且 token 预算**确实截断**了消息时才注入——
+  // 没有截断就没有信息损失，不许假报；标记里带截断条数与回查工具，让模型知道自己
+  // 正在看一份不完整的历史，而不是把截断后的上下文当全集。
+  const truncatedAway = messagesForTruncation.length - truncatedMessages.length
+  const foldDegradedMsg: LLMMessage | null =
+    summaryFailure && truncatedAway > 0
+      ? {
+          role: 'user',
+          content:
+            '[历史折叠（降级）]\n' +
+            `本轮摘要压缩失败，已截断 ${truncatedAway} 条较早消息（原文完整保存在本会话中）。` +
+            '需要核对原文时，可调用 query_session_messages 工具，以 before 游标向前翻阅。',
+        }
+      : null
   // E2 收口：item_count = 压缩/截断后**实际进 prompt** 的消息条数（单位：条）
   trace.endSpan(compressHandle, 'ok', { itemCount: truncatedMessages.length })
 
@@ -803,6 +911,19 @@ export async function runAgentReply(
     triggerMsg.authorName
   )
 
+  // ── 唤醒自检（票 B 契约 C/D）──────────────────────────────
+  // 文本在 system prompt 组装完成后生成（拿得到本会话本猫的锚点）；**追加位置**以
+  // `llmMessages[0].content` 的**末尾**为准——它在 memory / knowledge 两段注入之后
+  // 才真正落笔（见下方「唤醒自检落笔」），否则两段注入会追加到自检行之后，A6
+  // 「llmMessages[0].content 以 [运行时自检] 段结尾」不成立。
+  //
+  // `getRuntimeInstance()` 为 null（测试进程 / CLI 兜底 / 启动采集失败）→ 不注入，
+  // 既有 system prompt 一字不变（追加式，A6）。未注册时连锚点都不查。
+  const runtimeInstance = getRuntimeInstance()
+  const runtimeSelfCheck = runtimeInstance
+    ? buildRuntimeSelfCheck(runtimeInstance, resolveLastOwnMessageAt(sessionId, agent.id))
+    : null
+
   // 动态上下文指令：根据当前场景注入系统级提示（审查循环、交接触发等）
   const dynamicHints = buildDynamicHints(agent, triggerMsg.content, relevantMessages, {
     // 链锚 = 触发消息的 messages.task_id（T-E 后 ingest 必落此列）。缺省 = 存量无锚
@@ -847,8 +968,11 @@ export async function runAgentReply(
     { role: 'system', content: finalSystemPrompt },
     ...dynamicHints.map((h) => ({ role: 'system' as const, content: h })),
     // 摘要块放消息数组最前（user 段第一，system 段之后）——独立于 runningSummary
-    // （system 段注入 :2286），两段不共享状态（分层互不耦合钉死）
+    // （后者注入 system 段，见 `injectSummaryIntoSystem` 调用处），两段不共享状态
+    // （分层互不耦合钉死）。
+    // 降级标记与摘要块互斥：有块说明没降级。
     ...(summaryBlockMsg ? [summaryBlockMsg] : []),
+    ...(foldDegradedMsg ? [foldDegradedMsg] : []),
     ...truncatedMessages.map((m: any, idx: number) => {
       const isLast = idx === truncatedMessages.length - 1
 
@@ -1125,6 +1249,18 @@ export async function runAgentReply(
     })
   }
 
+  // ── 唤醒自检落笔（票 B 契约 D / 验收 A6）────────────────────
+  // 放在 memory / knowledge 注入**之后**：那两段是 `llmMessages[0].content + 注入块`，
+  // 若自检行早一步落笔就会被挤到中间，A6 的「以自检段结尾」不成立。
+  // 注入位置仍是**第一条 system message**，`\n\n` 连接；不坐 `dynamicHints`
+  // （那里有「超限当最旧先丢」的观察项，常驻证据不能坐可被丢掉的位置）。
+  if (runtimeSelfCheck) {
+    llmMessages[0] = {
+      ...llmMessages[0],
+      content: `${llmMessages[0].content}\n\n${runtimeSelfCheck}`,
+    }
+  }
+
   // ── 最终 token 预算复核 ──────────────────────────
   // summary + memory + 知识库注入后重新估算总 token。
   // 超预算时不丢弃任何上下文，直接触发会话交接（fire-and-forget）——
@@ -1248,6 +1384,9 @@ export async function runAgentReply(
         memoryResult?.stats?.truncated ? 'truncated' : undefined
       ),
       traceSection(TRACE_SECTION_KEYS.knowledge, knowledgeContext),
+      // 自检行取了 `buildRuntimeSelfCheck` 的原文（不含连接用的 `\n\n`）；未注册实例
+      // / 返回 null 时传空串 ⇒ 本节记 `empty`，但键仍在（并集不变量不因未注入而破）。
+      traceSection(TRACE_SECTION_KEYS.runtimeSelfCheck, runtimeSelfCheck ?? ''),
     ],
   })
 
@@ -1304,9 +1443,9 @@ export async function runAgentReply(
     },
   })
 
-  // ── 运行时长心跳（headless 黑盒可观测性）────────────────
-  // dsh 等 headless 适配器在子进程 close 前一个 chunk 都不 yield，上面那个
-  // 「回复中」状态从第一秒到最后 107 秒一动不动——用户无法判断进程是还在跑
+  // ── 运行时长心跳（首个 chunk 到达前的静默期 / 非流式路径 / A2A）────────────────
+  // 首个 chunk 到达前的上下文组装与整步思考、非流式路径、A2A 触发时，上面那个
+  // 「回复中」状态可能长时间一动不动——用户无法判断进程是还在跑
   // 还是已经死了。周期重发 MESSAGE_AGENT_STATUS（status 不变、startedAt 相同），
   // 前端据此显示「回复中 · 已 N 秒」N 递增。
   // 落点放在 runAgentReply 而非适配器层：所有适配器统一受益，零新增 socket 事件、
