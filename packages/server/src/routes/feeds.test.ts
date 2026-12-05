@@ -10,6 +10,7 @@ import {
   updateFeedSummary,
   upsertFeedItem,
 } from '../feeds/store.js'
+import { enabledFeedSources } from '../feeds/sources.js'
 import { __flushSummaries, __test_resetSummaryWorker } from '../feeds/summary.js'
 import { feedRoutes, __test_inFlightKeys, __test_resetRefreshInFlight } from './feeds.js'
 
@@ -172,6 +173,8 @@ describe('feeds routes', () => {
         '2026-12-05',
         '2026-12-04',
       ])
+      // 「今天」由 server 下发（浏览器时区可能不同），前端据此判断可否重拉
+      expect(res.json().today).toBe(localDateString())
     })
 
     it('days 非法（0 / 366 / 非整数）→ 400', async () => {
@@ -278,12 +281,12 @@ describe('feeds routes', () => {
       const first = await app.inject({
         method: 'POST',
         url: '/api/feeds/digest/refresh',
-        payload: { sourceId: 'arxiv-cl' },
+        payload: { sourceId: enabledFeedSources()[0].id },
       })
       const second = await app.inject({
         method: 'POST',
         url: '/api/feeds/digest/refresh',
-        payload: { sourceId: 'openai-news' },
+        payload: { sourceId: enabledFeedSources()[1].id },
       })
       expect(first.statusCode).toBe(202)
       expect(second.statusCode).toBe(202)
@@ -292,6 +295,41 @@ describe('feeds routes', () => {
         expect(__test_inFlightKeys().length).toBe(2)
       })
       expect(pending.length).toBe(2)
+
+      for (const resolve of pending) resolve(new Response('boom', { status: 500 }))
+      await vi.waitFor(() => {
+        expect(__test_inFlightKeys()).toEqual([])
+      })
+    })
+
+    it('同一目标连点：整轮重复请求也是 202 幂等，不叠跑（P3-2）', async () => {
+      saveFeedDigest(localDateString(), '2026-12-05T02:00:00.000Z', [], 0)
+      const pending: Array<(res: Response) => void> = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          () =>
+            new Promise<Response>((resolve) => {
+              pending.push(resolve)
+            })
+        )
+      )
+
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: {},
+      })
+      const second = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: {},
+      })
+      expect(first.statusCode).toBe(202)
+      expect(second.statusCode).toBe(202)
+      // 只执行一轮：在飞键只有一个整轮键，第二次没有新起抓取
+      expect(__test_inFlightKeys()).toEqual([`${localDateString()}:*`])
+      expect(pending.length).toBe(enabledFeedSources().length)
 
       for (const resolve of pending) resolve(new Response('boom', { status: 500 }))
       await vi.waitFor(() => {

@@ -8,67 +8,37 @@
  * - 不带 `--force`：当天已生成则跳过（零网络）；
  * - `--force`：重跑当日（覆盖当日汇总快照；已收录条目不重复进汇总，摘要不重写 ready）；
  * - `--summary-only`：只补该日 pending/failed 摘要，不抓 feed、不重跑装配；
- * - `--no-summary`：跑完装配立即退出，不等摘要（默认会等队列跑完，便于人工核对）。
+ * - `--no-summary`：跑完装配立即退出，不等摘要（默认会等队列跑完，便于人工核对）；
+ * - **全量跑只允许今天**（`--date` 非今天且没带 `--summary-only` → exit 1）：历史
+ *   `digest_date` 是只读快照，用当前 feed 重灌会不可逆地污染历史（P2-B）。
  *
  * 退出码：参数非法 / 无汇总走 1；单源失败**不**让进程失败（全源失败也写 ready 行，
  * 这正是 A4 要验证的路径）。
  */
 import '../env.js'
 import { initDb } from '../db/index.js'
-import { isValidDigestDate, localDateString } from './date.js'
+import { checkCliDate, parseCliArgs } from './cli-args.js'
+import { localDateString } from './date.js'
 import { runFeedDigest } from './digest.js'
 import { getFeedDigest, getFeedItemsByDate } from './store.js'
 import { __flushSummaries, enqueueSummaryRun } from './summary.js'
 
-interface CliArgs {
-  date?: string
-  force: boolean
-  summaryOnly: boolean
-  noSummary: boolean
-}
-
-function parseArgs(argv: ReadonlyArray<string>): CliArgs | string {
-  const args: CliArgs = { force: false, summaryOnly: false, noSummary: false }
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg = argv[i]
-    if (arg === '--force') {
-      args.force = true
-      continue
-    }
-    if (arg === '--summary-only') {
-      args.summaryOnly = true
-      continue
-    }
-    if (arg === '--no-summary') {
-      args.noSummary = true
-      continue
-    }
-    if (arg === '--date') {
-      args.date = argv[i + 1]
-      i += 1
-      continue
-    }
-    if (arg.startsWith('--date=')) {
-      args.date = arg.slice('--date='.length)
-      continue
-    }
-    return `unknown argument: ${arg}`
-  }
-  if (args.date !== undefined && !isValidDigestDate(args.date)) {
-    return `invalid --date: ${args.date} (expected YYYY-MM-DD)`
-  }
-  return args
-}
-
 async function main(): Promise<number> {
-  const parsed = parseArgs(process.argv.slice(2))
+  const parsed = parseCliArgs(process.argv.slice(2))
   if (typeof parsed === 'string') {
     console.error(`[feeds-cli] ${parsed}`)
     return 1
   }
 
+  const today = localDateString()
+  const dateError = checkCliDate(parsed, today)
+  if (dateError !== null) {
+    console.error(`[feeds-cli] ${dateError}`)
+    return 1
+  }
+
   initDb()
-  const date = parsed.date ?? localDateString()
+  const date = parsed.date ?? today
 
   if (parsed.summaryOnly) {
     if (getFeedDigest(date) === undefined) {

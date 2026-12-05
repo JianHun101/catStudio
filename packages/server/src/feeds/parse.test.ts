@@ -297,4 +297,16 @@ describe('feeds/parse · cleanSummary', () => {
     expect(cleaned).toContain('real text')
     expect(cleaned).not.toContain('alert')
   })
+
+  it('双层转义（&amp;lt;）也不会把标签漏进材料（P3-1）', () => {
+    // 第一次解码只露出 `&lt;`，第二次才露出真标签；若第二次解码后没有再去标签，
+    // `<script>` / `<p>` 会原样进摘要提示词。
+    const cleaned = cleanSummary(
+      '&amp;lt;script&amp;gt;alert(1)&amp;lt;/script&amp;gt;&amp;lt;p&amp;gt;safe text&amp;lt;/p&amp;gt;'
+    )
+    expect(cleaned).toContain('safe text')
+    expect(cleaned).not.toContain('alert')
+    expect(cleaned).not.toContain('<')
+    expect(cleaned).not.toContain('>')
+  })
 })

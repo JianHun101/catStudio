@@ -22,9 +22,9 @@ status: active
   `disabled` 的 arXiv cs.CV；加载期 Zod 校验 + id 唯一 + http(s) 校验，非法即抛。
 - `packages/server/src/feeds/store.ts`：同源同 guid 去重（冲突只刷新内容列、不改
   `digest_date`）、每日汇总写入/读取、按日取条目。
-- `packages/server/src/feeds/scheduler.ts`：启动 10s 首跑 + 每小时 tick、当天已生成
-  跳过、`CATSTUDY_PROBE_MODE=1` 跳过并 warn、`FEEDS_ENABLED=0` 关闭、单轮失败不阻塞、
-  在飞不叠抓取、`stop()` 清两个定时器。**默认 runner 显式抛错**（阶段 2 待接线）。
+- `packages/server/src/feeds/scheduler.ts`：启动后 60s 首跑 + 每小时 tick、当天已生成
+  （判 `feed_digests` 行）跳过、`CATSTUDY_PROBE_MODE=1` 跳过并 warn、`FEEDS_ENABLED=0` 关闭、
+  单轮失败不阻塞且当天不自动重试（`attemptedDate`）、在飞不叠抓取、`stop()` 清两个定时器。
 - `packages/server/src/routes/feeds.ts` + `index.ts`：`GET /api/feeds/digest` 注册；
   `missing` 是 200；日期形状/日历日非法 400；启动/关停接 scheduler。
 - `packages/web/src/views/FeedsView.vue` + `useApi.getFeedDigest` + `App.vue` 根级轨道
@@ -33,9 +33,12 @@ status: active
 
 ### 阶段 2 必须同批返工的阶段 1 面
 
-1. **调度节奏**：现实现是「启动 10s 首跑 + 每小时 tick」，与用户裁决冲突。改成：
-   启动流程完成后 60 秒后台检查当天是否已生成，未生成则跑；**删掉每小时 tick**（失败
-   已改为手动重拉，自动重试只会掩盖问题）。`FEEDS_ENABLED` 与探针跳过保留。
+1. **调度节奏（已按此落地，勿再改回「只启动一次」）**：启动流程完成后 **60 秒**首跑；
+   之后**每小时检查一次**「今天有没有 `feed_digests` 行」，没有才跑——小时 tick 只用于
+   **跨天补当天**，当天已有行（含失败日已写 `ready` 行）就跳过，所以**不是自动重试**；
+   进程内 `attemptedDate` 再压一层「失败日当天不重跑」。`FEEDS_ENABLED` 与探针跳过保留。
+   历史教训：4028dc49 之前的 spec/tickets/ADR 曾写「删掉每小时 tick」，那会让连续运行
+   跨过午夜的进程第二天不生成汇总；判定依据是 `scheduler.ts::FEEDS_TICK_INTERVAL_MS`。
 2. **契约字段**：`FeedSourceStatusSchema` 补 `skippedCount`（默认 0）、`stale`（默认
    `false`）与 `via`（`'direct' | 'mirror' | null`）；`FeedDigestSchema` 顶层补
    `disabledCount`（默认 0，`disabled` 源不进 `sources[]`）；`FeedItemSchema` 补 `summaryStatus`
@@ -88,9 +91,10 @@ status: active
    需换网络出口或等源恢复，属外部条件。
 4. **`FEED_FETCH_TIMEOUT_MS`** 阶段 1 尚未被消费；阶段 2 的 `fetch.ts` 读取。
 
-## 票 FD-1-S2 · 阶段 2 —— 已实施，待审查
+## 票 FD-1-S2 · 阶段 2 —— 已实施，审查返工中
 
-**阻塞条件**：无。spec v2 已复核通过并冻结（2026-12-05），依赖已批，阶段 2 已按票面实施。
+**阻塞条件**：无。spec v2 已复核通过并冻结（2026-12-05），依赖已批，阶段 2 已按票面实施；
+当前处于审查返工轮（P2-A 调度复述、P2-B CLI 历史日期拦截）。
 
 ### 范围
 
@@ -132,8 +136,10 @@ status: active
   ready 日期，倒序）；新增 `POST /api/feeds/digest/:date/summary-retry`（只补该日
   `pending`/`failed` 摘要，不重抓 feed、不重写 `ready`；非法日期 400、无汇总 404）；
   `GET` 的 `disabledCount`：`ready` 读快照、`missing` 读当前配置。
-- `packages/server/src/feeds/cli.ts` + `packages/server/package.json` 的
+- `packages/server/src/feeds/cli.ts` + `feeds/cli-args.ts` + `packages/server/package.json` 的
   `feeds:fetch`（`--force` 重跑当日；`--date=YYYY-MM-DD --summary-only` 走同一个补跑函数）。
+  **全量跑只允许今天**：`--date` 非今天且没带 `--summary-only` → exit 1；历史日期只允许补摘要，
+  避免用当前 feed 重灌历史 `digest_date`（与 HTTP `refresh` 今天-only 同源）。
 - `packages/web/src/views/FeedsView.vue`：热度区 + 来源分组；标题即链接；技术细节只进
   `title`；悬浮提示；跳过条目提示；`stale` 源行文案（两档）；「已禁用 N」（N=0 不渲染该格）；
   失败源**顶部横幅**（源名 + 原因）与单源重试；拉取完成页内通知、不弹窗；全源失败显示失败
@@ -158,7 +164,9 @@ status: active
   spec「安全基线」§6 的 fixture 清单**（DOCTYPE 拒收 / CDATA 与注释内 DOCTYPE 放行 /
   假 CDATA 对抗 / 5MB body / gzip 炸弹 / 深嵌套 200 层 / 密集实体全量通过 / Atom 时间缺失）——
   票面必须带这份清单，否则 A1 的安全基线面会整段漏掉。
-- 阶段 2 完成后跑 A1–A6 与 A3 真机截图。
+- A1–A6 已跑：证据见 `docs/run/feed-digest/a3-evidence.md`（A4 以注入全失败快照 + 全源失败
+  单测为等价证据，未实跑 CLI 断网路径）；跨天调度、历史 refresh 400、CLI 历史日期拦截
+  各有单测。
 
 ### 依赖
 

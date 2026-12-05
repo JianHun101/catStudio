@@ -141,7 +141,7 @@ describe('FeedsView 静态结构（?raw）', () => {
 describe('FeedsView 挂载', () => {
   beforeEach(() => {
     vi.clearAllMocks()
-    getFeedDigests.mockResolvedValue({ dates: [] })
+    getFeedDigests.mockResolvedValue({ dates: [], today: '2026-12-05' })
   })
 
   it('初始加载态', () => {
@@ -314,6 +314,7 @@ describe('FeedsView 挂载', () => {
     getFeedDigest.mockResolvedValue({ ...readyDigest, date: '2026-12-04' })
     getFeedDigests.mockResolvedValue({
       dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+      today: '2026-12-05',
     })
     const wrapper = mount(FeedsView)
     await flushPromises()
@@ -328,10 +329,35 @@ describe('FeedsView 挂载', () => {
     expect(labels).not.toContain('重试此源')
   })
 
+  it('「今天」以 server 下发的日期为准，不跟浏览器时区走（P3-4）', async () => {
+    // 浏览器在 12-05，server 的今天是 12-04：选 12-04 必须是可重拉，不是只读
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 5, 12, 0, 0))
+      getFeedDigest.mockResolvedValue({ ...readyDigest, date: '2026-12-04' })
+      getFeedDigests.mockResolvedValue({
+        dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+        today: '2026-12-04',
+      })
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+
+      await wrapper.get('.feeds-date-select').setValue('2026-12-04')
+      await flushPromises()
+
+      expect(wrapper.text()).not.toContain('历史日期只读')
+      expect(wrapper.findAll('button').map((b) => b.text())).toContain('重新拉取')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('日期导航：切换日期后按该日期重新拉取', async () => {
     getFeedDigest.mockResolvedValue(readyDigest)
     getFeedDigests.mockResolvedValue({
       dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+      today: '2026-12-05',
     })
     const wrapper = mount(FeedsView)
     await flushPromises()

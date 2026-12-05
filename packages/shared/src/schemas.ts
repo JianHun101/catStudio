@@ -226,6 +226,8 @@ export const FeedDigestDateSchema = z.object({
 
 export const FeedDigestDatesSchema = z.object({
   dates: z.array(FeedDigestDateSchema),
+  /** server 本地日历日；前端判断「是不是今天」用它，不用浏览器时区 */
+  today: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
 })
 
 /** 摘要补跑响应（`POST /api/feeds/digest/:date/summary-retry`）；`queued` 只计本次新入队 */

@@ -20,6 +20,8 @@ import { fmtUtcShort } from '@/utils/time'
 
 const digest = ref<FeedDigest | null>(null)
 const dates = ref<FeedDigestDate[]>([])
+/** server 下发的「今天」；浏览器时区与 server 不一致时以它为准（P3-4） */
+const serverToday = ref('')
 const selectedDate = ref('')
 const loading = ref(true)
 const error = ref('')
@@ -74,8 +76,14 @@ const allSourcesFailed = computed(
 )
 
 const selectedLabel = computed(() => digest.value?.date ?? '')
-/** 只有「今天」允许重抓；历史日期是只读快照（服务端同样拒绝，见 P2-2） */
-const isToday = computed(() => selectedDate.value === '' || selectedDate.value === localToday())
+/**
+ * 只有「今天」允许重抓；历史日期是只读快照（服务端同样拒绝，见 P2-2）。
+ * 「今天」取 server 下发的日期，不取浏览器本地日期——远端浏览器时区不同时，
+ * 用本地日期会看不到或误开「重新拉取」。
+ */
+const isToday = computed(
+  () => selectedDate.value === '' || selectedDate.value === (serverToday.value || localToday())
+)
 const canPrev = computed(() => {
   const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
   return index >= 0 && index < dates.value.length - 1
@@ -127,10 +135,17 @@ async function load(silent = false): Promise<void> {
 async function loadDates(): Promise<void> {
   try {
     const data = await api.getFeedDigests(60)
-    if (alive) dates.value = data.dates
+    if (alive) {
+      dates.value = data.dates
+      serverToday.value = data.today
+    }
   } catch {
-    // 日期列表拿不到不影响看今天；不把整页打成错误态
-    if (alive) dates.value = []
+    // 日期列表拿不到不影响看今天；不把整页打成错误态。
+    // 拿不到时 `isToday` 回退到浏览器本地日期（与旧行为一致）。
+    if (alive) {
+      dates.value = []
+      serverToday.value = ''
+    }
   }
 }
 
@@ -156,7 +171,10 @@ function step(direction: -1 | 1): void {
 /**
  * 轮询直到 `generatedAt` 变化（手动重拉是 202 + 后台跑，没有推送通道）。
  * 单源重试同样更新 `generatedAt`（服务端 `updateFeedDigestSources`），因此成功/失败
- * 都能结束轮询，不会在 24 秒后误报「仍未完成」（P2-1）。
+ * 都能结束轮询（P2-1）。
+ *
+ * 窗口 60 × 2s = 120s：单源重试最坏是「抓取 20s（arXiv 源配置）+ 最多 20 条 HN 查询
+ * （并发 2、单条 3s ≈ 30s）」，24s 的旧窗口会在操作仍在跑时就报「仍未完成」（P3-3）。
  */
 function pollForNewDigest(previousGeneratedAt: string | null, sourceId?: string): void {
   stopPolling()
@@ -179,10 +197,10 @@ function pollForNewDigest(previousGeneratedAt: string | null, sourceId?: string)
         } else {
           flash(`今日汇总已生成 · ${digest.value?.items.length ?? 0} 条`)
         }
-      } else if (tries >= 12) {
+      } else if (tries >= 60) {
         stopPolling()
         refreshing.value = false
-        flash('重拉仍未完成，请稍后刷新页面查看')
+        flash('重拉仍在后台进行（已超过 2 分钟），可稍后刷新页面查看')
       }
     })
   }, 2000)
@@ -287,7 +305,7 @@ onBeforeUnmount(() => {
           <button type="button" class="feeds-today-btn" @click="goToday">今天</button>
         </div>
         <span v-if="digest?.generatedAt" class="feeds-generated">
-          生成于 {{ fmtUtcShort(digest.generatedAt) }}
+          最近更新 {{ fmtUtcShort(digest.generatedAt) }}
         </span>
       </div>
     </header>

@@ -138,7 +138,9 @@ export async function feedRoutes(app: FastifyInstance): Promise<void> {
       itemCount: row.item_count,
       generatedAt: row.generated_at,
     }))
-    return reply.send({ dates })
+    // `today` 由 server 下发：浏览器时区可能与 server 不同，前端不能用本地日历日判断
+    // 「这个日期是不是今天」（否则远端浏览器会看不到/看错「重新拉取」按钮）。
+    return reply.send({ dates, today: localDateString() })
   })
 
   app.post('/api/feeds/digest/:date/summary-retry', async (req, reply) => {
@@ -182,6 +184,11 @@ export async function feedRoutes(app: FastifyInstance): Promise<void> {
     }
 
     const key = `${date}:${sourceId ?? '*'}`
+    // 同一目标连点必须先于「忙」判定：否则整轮连点会得到 409，与注释/文档写的
+    // 「同一目标幂等接受 202」不符（P3-2）。
+    if (refreshInFlight.has(key)) {
+      return reply.status(202).send({ accepted: true, date, sourceId: sourceId ?? null })
+    }
     const busy = inFlightKeysForDate(date)
     const wholeDayBusy = busy.includes(`${date}:*`)
     if (sourceId === undefined && busy.length > 0) {
@@ -191,10 +198,6 @@ export async function feedRoutes(app: FastifyInstance): Promise<void> {
       return reply
         .status(409)
         .send({ error: 'a full refresh for this date is already in progress' })
-    }
-    if (refreshInFlight.has(key)) {
-      // 同一目标连点：幂等接受，不叠跑
-      return reply.status(202).send({ accepted: true, date, sourceId: sourceId ?? null })
     }
 
     const task = (sourceId ? refreshFeedSource(sourceId, { date }) : refreshFeedDigest({ date }))

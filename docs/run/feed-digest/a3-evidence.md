@@ -1,13 +1,26 @@
 # A3 真机自证附证（2026-12-05）
 
-对象：`c5452e37` 之后的返工提交（P1-1 / P2-1..P2-6 修复轮）。
-数据：worktree 的 dev 库 `packages/server/data/cat-study-dev.db`（只读查询，不改库）。
+对象：`4028dc49` 之后的返工提交（P2-A 调度复述 / P2-B CLI 历史日期拦截 / P3 1–8 同批扫）。
+数据：worktree 的 dev 库 `packages/server/data/cat-study-dev.db`（只读查询，不改库；A2 的 CLI 重跑会刷新当日快照，见 §2.5）。
 
-## 1. 空态截图（本补）
+## 1. 截图
+
+### 1.1 ready 态（本轮回读重截）
+
+- 路径：`docs/run/feed-digest/a3-feeds-ready.png`
+- 数据来源：本 worktree 的**探针实例**（`PORT=39127 CATSTUDY_PROBE_MODE=1 MEMORY_ENABLED=false`）真实回读
+  `GET /api/feeds/digest?date=2026-12-05` → `status=ready`、`items=78`、`sources_ok=4/6`、
+  `non_http_url=0`、`disabledCount=1`、`generatedAt=2026-12-05T08:06:08.271Z`；
+  `GET /api/feeds/digests?days=60` → `dates=2`、`today=2026-12-05`。
+- 生成方式：vite dev（5199）+ Playwright 拦截 `/api/feeds/**` 并回填上述真实响应，页面本身是真实前端；
+  截图可见「最近更新」标签、直连 4 · 失败 2、已禁用 1、源失败横幅、热度轨与来源分组。
+- 注：页面顶部「评估告警」条来自同机真实 server 的其它接口，不是本功能。
+
+### 1.2 空态
 
 - 路径：`docs/run/feed-digest/a3-feeds-empty.png`
-- 条件：接口返回 `status:'missing'`、`sources:[]`、`items:[]`；页面显示「今日汇总还没生成（2026-12-05）」+ 每小时检查说明，不显示「加载失败」。
-- 生成方式：vite dev（5173）+ Playwright 路由拦截 `/api/feeds/digest*`，只替换接口响应，页面本身是真实构建产物；不是组件单测截图。
+- 条件：接口返回 `status:'missing'`、`sources:[]`、`items:[]`；页面显示「今日汇总尚未生成（2026-12-05）」+ 每小时检查说明，不显示「加载失败」。
+- 生成方式：vite dev + Playwright 路由拦截 `/api/feeds/digest*`，只替换接口响应，页面本身是真实构建产物；不是组件单测截图。
 
 ## 2. 摘要抽检（随机 3 条：`ORDER BY RANDOM() LIMIT 3`）
 
@@ -40,10 +53,34 @@
 
 处置：摘要模板升到 `feed-summary-v2`，新增第 5 条「人名、职务、机构只能照抄材料；材料没有明说的归属关系不要补全」。这是提示词层收窄，**不能保证模型不再犯**；抽检仍是人工附证，不是自动反证。该条旧摘要已存在库里，重跑不会覆盖 `ready`（`WHERE summary_status IN ('pending','failed')`），如需重生成要人工把该行置回 `failed` 后点「补摘要」——本轮未动库。
 
+## 2.5 A2 真实 CLI 重跑（本轮，修复后代码）
+
+命令（`packages/server` 下）：`node --import tsx src/feeds/cli.ts --force --no-summary`
+
+```
+[feeds-cli] FAIL arxiv-cl via=null items=0 skipped=0 stale=false error=HTTP 403
+[feeds-cli] ok   openai-news via=direct items=20 skipped=0 stale=false
+[feeds-cli] FAIL deepmind-blog via=null items=20 skipped=0 stale=false error=fetch failed
+[feeds-cli] ok   qbitai via=direct items=18 skipped=0 stale=false
+[feeds-cli] ok   mit-tr-ai via=direct items=10 skipped=0 stale=false
+[feeds-cli] ok   the-verge-ai via=direct items=10 skipped=0 stale=false
+[feeds-cli] date=2026-12-05 items=78 sources_ok=4/6
+```
+
+退出码 0。随后探针实例回读同一批（见 §1.1）：`sources_ok=4/6`、`items=78`、全部 `url` 以 `http` 开头，
+`generatedAt=2026-12-05T08:06:08.271Z`。`deepmind-blog` 本轮 `fetch failed`、`itemCount` 仍为 20，
+是「失败快照保留当日本源已收录条数」的预期行为（不是 0）。
+
+**CLI 历史日期拦截（P2-B）实测**：
+`node --import tsx src/feeds/cli.ts --date=2026-12-04 --no-summary` → exit 1，
+输出 `--date 2026-12-04 is only allowed with --summary-only: full runs are today-only …`；
+`--summary-only --date=2026-12-04` 仍走补摘要路径（单测 `feeds/cli-args.test.ts` 覆盖）。
+
 ## 3. A4 证据口径
 
 - 截图：`docs/run/feed-digest/a4-all-failed.png`（接口 `status:'ready'`、`sources` 全 `ok:false`、`items:[]`，页面显示全失败横幅而不是「还没生成」）。
 - 数据来源：向 dev 库注入一行全失败快照（`error="A4 injected: network down"`），**不是**真实断网跑 CLI；真实「注入全失败 fetch」路径由 `feeds/digest.test.ts` 的「全源失败仍写 ready 行」用例覆盖（断言 `items:[]`、`sources` 全 `ok:false`、`generatedAt` 非空）。
+- 口径裁决：spec A4 已接受「注入快照 + 全源失败单测」为**等价证据**（断言同一组字段），不把「必须真断网」写成唯一形式；后续若要更强证据，可补 CLI 断网路径，但不作为本票阻塞项。
 - 接口读数：`GET /api/feeds/digest?date=2026-12-04` → HTTP 200、`status=ready`、`sources 6/6 failed`、`items=0`、`error` 有文本。
 
 ## 4. 依赖审计（本提交新增链）
@@ -57,8 +94,11 @@
 
 ```bash
 # 随机抽检（只读）
-node --input-type=module -e "…"   # 见提交说明；查询 feed_items.summary / summary_zh
-# 空态截图
-node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5173   # packages/web 下
-node .tmp-empty-shot.mjs                                           # Playwright 拦截 /api/feeds/digest*
+node --input-type=module -e "…"   # 查询 feed_items.summary / summary_zh
+# A2 真实 CLI（packages/server 下；会刷新当日快照）
+node --import tsx src/feeds/cli.ts --force --no-summary
+# 探针实例回读（任意空闲端口；必须带 CATSTUDY_PROBE_MODE=1）
+PORT=39127 CATSTUDY_PROBE_MODE=1 MEMORY_ENABLED=false node --import tsx src/index.ts
+# 页面截图（packages/web 下起 vite；Playwright 拦截 /api/feeds/** 回填上面的真实响应）
+node node_modules/vite/bin/vite.js --host 127.0.0.1 --port 5199
 ```
