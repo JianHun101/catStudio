@@ -171,6 +171,12 @@ describe('FeedsView 静态结构（?raw）', () => {
     expect(source).toContain('汇总还没生成')
     expect(source).toContain('加载失败')
   })
+
+  it('≤760 单列时占位格隐藏，避免奇数卡片末尾多一块空白卡（P3-4）', () => {
+    const mobile = source.slice(source.indexOf('@media (max-width: 760px)'))
+    expect(mobile).toContain('.feeds-card-placeholder')
+    expect(mobile).toContain('display: none')
+  })
 })
 
 describe('FeedsView 挂载', () => {
@@ -347,6 +353,31 @@ describe('FeedsView 挂载', () => {
     expect(okHead.get('.feeds-dot').classes()).toContain('ok')
   })
 
+  it('分组头遇到未知源 → 中性灰点，不画成「正常」绿点（P3-6）', async () => {
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      items: [
+        {
+          id: 10,
+          sourceId: 'unknown-source',
+          sourceName: '未知来源',
+          title: 'Orphan item',
+          url: 'https://example.com/10',
+          summary: null,
+          summaryStatus: 'empty',
+          publishedAt: '2026-12-04T00:00:00.000Z',
+          heat: null,
+        },
+      ],
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const dot = wrapper.get('.feeds-group-head .feeds-dot')
+    expect(dot.classes()).not.toContain('ok')
+    expect(dot.classes()).not.toContain('bad')
+  })
+
   it('页脚改为「最近 60 个有汇总的日期」（P3-4）', async () => {
     getFeedDigest.mockResolvedValue(readyDigest)
     const wrapper = mount(FeedsView)
@@ -411,6 +442,36 @@ describe('FeedsView 挂载', () => {
     }
   })
 
+  it('批量重试中途提交失败：已提交的源继续轮询，不卡在「重试中…」（P3-5）', async () => {
+    vi.useFakeTimers()
+    try {
+      const refresh = vi.mocked(api.refreshFeedDigest)
+      refresh.mockResolvedValueOnce({ accepted: true, date: '2026-12-05', sourceId: 'mit-tr-ai' })
+      refresh.mockRejectedValueOnce(new Error('HTTP 500'))
+      getFeedDigest.mockResolvedValueOnce(digestWithTwoFailed())
+      getFeedDigest.mockResolvedValue(digestWithRecovered(['mit-tr-ai']))
+
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+      const retry = wrapper.findAll('button').find((b) => b.text().includes('重试失败源'))
+      await retry!.trigger('click')
+      await flushPromises()
+
+      // 只提交了第一个源：提示部分提交，而不是整轮失败
+      expect(wrapper.text()).toContain('已提交 1/2 个失败源')
+      expect(wrapper.text()).toContain('HTTP 500')
+
+      // 已提交的源回到 ok：继续轮询并报「已恢复」，refreshing 不再挂着
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+      expect(wrapper.text()).toContain('1 个失败源已恢复')
+      expect(wrapper.text()).not.toContain('重试中…')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('按来源浏览：组头 = 源名 + N 条；缩排行标题即链接', async () => {
     getFeedDigest.mockResolvedValue(readyDigest)
     const wrapper = mount(FeedsView)
@@ -440,16 +501,16 @@ describe('FeedsView 挂载', () => {
     expect(text).toContain('3 条无摘要（1 失败 · 1 源未提供 · 1 生成中）')
   })
 
-  it('失败源横幅含名字与原因；跳过条数、stale 两档文案都在页面有出口', async () => {
+  it('失败源横幅常驻「N 个源未能直连，可能需要代理」，含名字与原因；状态条不重复', async () => {
     getFeedDigest.mockResolvedValue(readyDigest)
     const wrapper = mount(FeedsView)
     await flushPromises()
 
     const banner = wrapper.get('.feeds-banner').text()
-    expect(banner).toContain('1 个源抓取失败')
+    expect(banner).toContain('1 个源未能直连，可能需要代理')
     expect(banner).toContain('MIT TR')
     expect(banner).toContain('HTTP 500')
-    // P3-1：与横幅重复的「N 个源未能直连」状态格已删，避免换行时出现悬空竖线
+    // 提醒只出现一次：状态条那格继续不渲染（避免换行时悬空竖线）
     expect(wrapper.get('.feeds-statusbar').text()).not.toContain('未能直连')
 
     const text = wrapper.text()
@@ -460,6 +521,29 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.get('.feeds-sources').text()).not.toContain('The Verge最近更新早于 60 天')
     // 已禁用 N 读顶层 disabledCount
     expect(text).toContain('已禁用 1')
+  })
+
+  it('无失败源时没有失败横幅，整页不含「未能直连 / 可能需要代理」（P2-1 反向）', async () => {
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      sources: readyDigest.sources.map((s) => ({ ...s, ok: true, error: null })),
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    expect(wrapper.find('.feeds-banner').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('未能直连')
+    expect(wrapper.text()).not.toContain('可能需要代理')
+  })
+
+  it('disabledCount=0 → 状态条不渲染「已禁用 0」（A3 / P3-1）', async () => {
+    getFeedDigest.mockResolvedValue({ ...readyDigest, disabledCount: 0 })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const bar = wrapper.get('.feeds-statusbar').text()
+    expect(bar).not.toContain('已禁用')
+    expect(wrapper.text()).not.toContain('已禁用 0')
   })
 
   it('「补摘要 N 条」按钮：N = failed + pending，点击投递到同一日期补跑接口', async () => {
@@ -477,13 +561,14 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.text()).toContain('已入队 2 条摘要')
   })
 
-  it('零条目 + 窗口内全已收录 → 空态文案准确，右栏源状态仍渲染（P2-A）', async () => {
+  it('零条目 + 窗口内无新增 → 空态不再断言「都已收录」，右栏源状态仍渲染（P2-A / P3-3）', async () => {
     getFeedDigest.mockResolvedValue({ ...readyDigest, items: [] })
     const wrapper = mount(FeedsView)
     await flushPromises()
 
-    expect(wrapper.text()).toContain('今日窗口内的条目都已收录过，没有新内容')
+    expect(wrapper.text()).toContain('今日没有新条目：源无更新，或窗口内候选都已收录')
     expect(wrapper.text()).not.toContain('正常源的内容都早于 60 天窗口')
+    expect(wrapper.text()).not.toContain('窗口内的条目都已收录过')
     // 右栏不再因为「没有条目」而整块消失
     const sourcesPanel = wrapper.get('.feeds-sources')
     expect(sourcesPanel.text()).toContain('arXiv cs.CL')
@@ -529,6 +614,39 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.text()).toContain('所有源都失败了')
     expect(wrapper.text()).not.toContain('今日汇总还没生成')
     expect(wrapper.get('.feeds-sources').text()).toContain('network down')
+  })
+
+  it('历史日期全源失败 → 提示可补摘要，不指向被隐藏的「重新拉取 / 重试此源」（P3-2）', async () => {
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      date: '2026-12-04',
+      items: [],
+      sources: readyDigest.sources.map((s) => ({
+        ...s,
+        ok: false,
+        itemCount: 0,
+        via: null,
+        error: 'network down',
+      })),
+    })
+    getFeedDigests.mockResolvedValue({
+      dates: [{ date: '2026-12-04', itemCount: 0, generatedAt: '2026-12-04T02:00:00.000Z' }],
+      today: '2026-12-05',
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    await wrapper.get('.feeds-date-select').setValue('2026-12-04')
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('所有源都失败了')
+    expect(text).toContain('历史日期只读，不能重新抓取')
+    expect(text).not.toContain('可点「重新拉取」')
+    // 历史日期下按钮确实隐藏，提示不能指向不存在的入口
+    const labels = wrapper.findAll('button').map((b) => b.text())
+    expect(labels).not.toContain('重新拉取')
+    expect(labels).not.toContain('重试此源')
   })
 
   it('请求失败 → 错误态 + 重试按钮；重试成功后渲染列表', async () => {

@@ -97,7 +97,7 @@ const emptyState = computed(() => {
   const allStale = ok.length > 0 && ok.every((s) => s.stale)
   const failHint =
     failed.length > 0
-      ? `另有 ${failed.length} 个源抓取失败，内容情况未知；失败原因见右侧「源状态」。`
+      ? `另有 ${failed.length} 个源抓取失败，内容情况未知；失败原因见「源状态」。`
       : ''
   if (allStale) {
     return {
@@ -105,8 +105,10 @@ const emptyState = computed(() => {
       hint: failHint || '等这些源有新内容后，会重新出现在汇总里。',
     }
   }
+  // `stale:false + itemCount:0` 同时覆盖「窗口内全已收录」与「feed 合法返回 0 条」，
+  // 统一说「已收录」会把后者说错（P3-3），所以两种可能都写出来。
   return {
-    title: `${day}窗口内的条目都已收录过，没有新内容`,
+    title: `${day}没有新条目：源无更新，或窗口内候选都已收录`,
     hint: failHint || '已收录过的条目不会在同一天重复出现；源有新内容后会进入后续汇总。',
   }
 })
@@ -335,16 +337,27 @@ async function retryAllFailed(): Promise<void> {
   const targets = failedSources.value.map((s) => s.id)
   if (targets.length === 0) return
   refreshing.value = true
-  try {
-    for (const sourceId of targets) {
+  const submitted: string[] = []
+  for (const sourceId of targets) {
+    try {
       await api.refreshFeedDigest({ sourceId, date: selectedDate.value || undefined })
+      submitted.push(sourceId)
+    } catch (err: unknown) {
+      const message = err instanceof Error && err.message ? err.message : '重拉失败'
+      if (submitted.length === 0) {
+        // 一个都没提交成功：没有后台任务可跟，直接报错
+        refreshing.value = false
+        flash(message)
+        return
+      }
+      // 部分提交成功：已提交的源仍在后台跑，继续按目标源轮询，不能让页面停在「重试中…」
+      flash(`已提交 ${submitted.length}/${targets.length} 个失败源，其余提交失败：${message}`)
+      pollFailedRetry(submitted)
+      return
     }
-    flash(`已提交 ${targets.length} 个失败源重试，正在后台抓取…`)
-    pollFailedRetry(targets)
-  } catch (err: unknown) {
-    refreshing.value = false
-    flash(err instanceof Error && err.message ? err.message : '重拉失败')
   }
+  flash(`已提交 ${targets.length} 个失败源重试，正在后台抓取…`)
+  pollFailedRetry(targets)
 }
 
 async function retrySummaries(): Promise<void> {
@@ -365,10 +378,11 @@ async function retrySummaries(): Promise<void> {
   }
 }
 
-/** 分组头圆点跟该源真实状态走（`source.ok`），不再恒绿 */
-function sourceOk(sourceId: string): boolean {
+/** 分组头圆点跟该源真实状态走（`source.ok`）；找不到源时保持中性灰，不画成「正常」（P3-6） */
+function sourceDotClass(sourceId: string): 'ok' | 'bad' | '' {
   const source = (digest.value?.sources ?? []).find((s) => s.id === sourceId)
-  return source ? source.ok : true
+  if (!source) return ''
+  return source.ok ? 'ok' : 'bad'
 }
 
 function sourceStatusText(source: FeedDigest['sources'][number]): string {
@@ -501,8 +515,8 @@ onBeforeUnmount(() => {
               aria-hidden="true"
             ></span>
             <span>
-              网络：直连 {{ directCount }} · 镜像 {{ mirrorCount }} · 失败
-              {{ failedSources.length }} · 已禁用 {{ disabledCount }}
+              网络：直连 {{ directCount }} · 镜像 {{ mirrorCount }} · 失败 {{ failedSources.length
+              }}<template v-if="disabledCount > 0"> · 已禁用 {{ disabledCount }}</template>
             </span>
           </span>
           <span v-if="digest.status === 'ready'" class="feeds-status-cell">
@@ -528,9 +542,11 @@ onBeforeUnmount(() => {
         <!-- ═══ 源失败横幅：单行常驻，不弹窗 ═══ -->
         <div v-if="failedSources.length > 0" class="feeds-banner" role="alert">
           <span class="feeds-dot bad" aria-hidden="true"></span>
-          <b>{{ failedSources.length }} 个源抓取失败</b>
+          <b>{{ failedSources.length }} 个源未能直连，可能需要代理</b>
           <span class="feeds-banner-detail">{{ failedSummary }}</span>
-          <span class="feeds-banner-note">· 其余 {{ okSourceCount }} 个源不受影响</span>
+          <span v-if="okSourceCount > 0" class="feeds-banner-note"
+            >· 其余 {{ okSourceCount }} 个源不受影响</span
+          >
           <span class="feeds-banner-sp"></span>
           <button
             v-if="isToday"
@@ -673,7 +689,10 @@ onBeforeUnmount(() => {
               <div v-if="allSourcesFailed" class="feeds-state feeds-state-error">
                 <p>{{ isToday ? '今日' : '该日' }}汇总已尝试抓取，但所有源都失败了。</p>
                 <p class="feeds-hint">
-                  失败原因见上方横幅；不会自动重试，可点「重新拉取」或右栏「重试此源」。
+                  <template v-if="isToday">
+                    失败原因见上方横幅；不会自动重试，可点「重新拉取」或「源状态」里的「重试此源」。
+                  </template>
+                  <template v-else> 失败原因见上方横幅；历史日期只读，不能重新抓取。 </template>
                 </p>
               </div>
 
@@ -752,7 +771,7 @@ onBeforeUnmount(() => {
                     <div class="feeds-group-head">
                       <span
                         class="feeds-dot"
-                        :class="sourceOk(group.id) ? 'ok' : 'bad'"
+                        :class="sourceDotClass(group.id)"
                         aria-hidden="true"
                       ></span>
                       <b>{{ group.name }}</b>
@@ -1759,6 +1778,11 @@ onBeforeUnmount(() => {
   .feeds-cards,
   .feeds-hero-sub {
     grid-template-columns: 1fr;
+  }
+
+  /* 单列下没有「半格缝隙」需要补，奇数卡片时占位格会变成一块 132px 空白卡（P3-4） */
+  .feeds-card-placeholder {
+    display: none;
   }
 
   .feed-item {
