@@ -113,32 +113,68 @@ export const DocumentBlockSchema = z.discriminatedUnion('type', [
 export type DocumentBlock = z.infer<typeof DocumentBlockSchema>
 export type DocumentBlockMeta = z.infer<typeof DocumentBlockMetaSchema>
 
-// ─── 前沿每日汇总（feed digest，票 FD-1）──────────────
+// ─── 前沿每日汇总（feed digest，票 FD-1 / FD-2）──────────────
 // 契约的**单一事实源**：server 路由与 web 页面都从这里的 `z.infer` 取类型。
 // `status='missing'`（今日还没生成）是合法响应，不是 404 —— 此时 `generatedAt` 为
 // `null`、`sources` / `items` 为空数组；`ready` 时 `generatedAt` 必有值。
-// `publishedAt` 由解析层归一为 ISO 8601 字符串（源没有发布时间时用抓取时刻兜底，
-// 不引入 `null` —— 契约示例是字符串，页面也不需要「无日期」这一态）。
+// `publishedAt` 由解析层归一为 ISO 8601 字符串；**缺失/非法时间的条目不进库**
+// （不是用抓取时刻兜底 —— 那会把旧条目伪装成今天，直接废掉 60 天收录闸门）。
 
-export const FeedItemSchema = z.object({
-  id: z.number().int(),
-  sourceId: z.string().min(1),
-  sourceName: z.string().min(1),
-  title: z.string(),
-  // 原链接是承重字段：只收 http(s)（zod 的 `.url()` 会放行 ftp 等协议）
-  url: z
-    .string()
-    .url()
-    .refine((v) => /^https?:\/\//i.test(v), 'url 必须是 http(s) 链接'),
-  summary: z.string(),
-  publishedAt: z.string(),
+/** 摘要四态：`ready` 有产物；`pending` 未生成；`failed` 失败；`empty` 材料不足未调模型 */
+export const FeedSummaryStatusSchema = z.enum(['ready', 'pending', 'failed', 'empty'])
+
+/** HN 热度快照（只有 points 参与排序，comments 只展示） */
+export const FeedHeatSchema = z.object({
+  points: z.number().int().nonnegative(),
+  comments: z.number().int().nonnegative(),
 })
+
+export const FeedItemSchema = z
+  .object({
+    id: z.number().int(),
+    sourceId: z.string().min(1),
+    sourceName: z.string().min(1),
+    title: z.string(),
+    // 原链接是承重字段：只收 http(s)（zod 的 `.url()` 会放行 ftp 等协议）
+    url: z
+      .string()
+      .url()
+      .refine((v) => /^https?:\/\//i.test(v), 'url 必须是 http(s) 链接'),
+    /** API 字段 = `summary_zh` 产物；非 `ready` 恒 `null` */
+    summary: z.string().nullable(),
+    summaryStatus: FeedSummaryStatusSchema,
+    publishedAt: z.string(),
+    heat: FeedHeatSchema.nullable(),
+  })
+  .superRefine((item, ctx) => {
+    // 两条一起钉：ready 必须非空（空串 ready 是反例），非 ready 必须是 null
+    if (item.summaryStatus === 'ready' && (item.summary === null || item.summary.trim() === '')) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['summary'],
+        message: 'summaryStatus=ready 时 summary 必须非空',
+      })
+    }
+    if (item.summaryStatus !== 'ready' && item.summary !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['summary'],
+        message: 'summaryStatus 非 ready 时 summary 必须为 null',
+      })
+    }
+  })
 
 export const FeedSourceStatusSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   ok: z.boolean(),
   itemCount: z.number().int().nonnegative(),
+  /** 缺发布时间 / 时间非法而跳过的条数；`ok:true` 时也要能显示（不与 error 混用） */
+  skippedCount: z.number().int().nonnegative().default(0),
+  /** 本次 feed 有内容但全部早于 60 天窗口（窗口内 0 候选） */
+  stale: z.boolean().default(false),
+  /** 实际抓取通道；`null` = 失败 */
+  via: z.enum(['direct', 'mirror']).nullable().default(null),
   error: z.string().nullable(),
 })
 
@@ -146,10 +182,34 @@ export const FeedDigestSchema = z.object({
   date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   status: z.enum(['ready', 'missing']),
   generatedAt: z.string().nullable(),
+  /** disabled 源数；ready 读当日快照，missing 读当前配置 */
+  disabledCount: z.number().int().nonnegative().default(0),
   sources: z.array(FeedSourceStatusSchema),
   items: z.array(FeedItemSchema),
+})
+
+/** 可用日期列表（`GET /api/feeds/digests`）；只列 ready 日期 */
+export const FeedDigestDateSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  itemCount: z.number().int().nonnegative(),
+  generatedAt: z.string(),
+})
+
+export const FeedDigestDatesSchema = z.object({
+  dates: z.array(FeedDigestDateSchema),
+})
+
+/** 摘要补跑响应（`POST /api/feeds/digest/:date/summary-retry`）；`queued` 只计本次新入队 */
+export const FeedSummaryRetryResultSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  queued: z.number().int().nonnegative(),
 })
 
 export type FeedItem = z.infer<typeof FeedItemSchema>
 export type FeedSourceStatus = z.infer<typeof FeedSourceStatusSchema>
 export type FeedDigest = z.infer<typeof FeedDigestSchema>
+export type FeedDigestDate = z.infer<typeof FeedDigestDateSchema>
+export type FeedDigestDates = z.infer<typeof FeedDigestDatesSchema>
+export type FeedSummaryStatus = z.infer<typeof FeedSummaryStatusSchema>
+export type FeedHeat = z.infer<typeof FeedHeatSchema>
+export type FeedSummaryRetryResult = z.infer<typeof FeedSummaryRetryResultSchema>

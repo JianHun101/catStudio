@@ -24,6 +24,10 @@ export const FeedSourceSchema = z.object({
     .regex(/^[a-z0-9][a-z0-9-]*$/, 'id 只允许小写字母/数字/连字符'),
   name: z.string().min(1),
   url: z.string().url(),
+  /** 同一 feed 的镜像地址；直连失败才尝试，`sources[].via` 记录实际通道 */
+  mirror: z.string().url().optional(),
+  /** 单源超时覆盖（毫秒）；不配走 `FEED_FETCH_TIMEOUT_MS`。arXiv 实测 12s，不能用统一 10s */
+  timeoutMs: z.number().int().positive().optional(),
   disabled: z.boolean().optional(),
 })
 
@@ -48,6 +52,9 @@ export function parseFeedSources(input: unknown): FeedSource[] {
     if (!/^https?:\/\//i.test(source.url)) {
       throw new Error(`[feeds] sources.json 配置非法：源「${source.id}」的 URL 不是 http(s)`)
     }
+    if (source.mirror !== undefined && !/^https?:\/\//i.test(source.mirror)) {
+      throw new Error(`[feeds] sources.json 配置非法：源「${source.id}」的 mirror 不是 http(s)`)
+    }
     if (ids.has(source.id)) {
       throw new Error(`[feeds] sources.json 配置非法：源 id 重复「${source.id}」`)
     }
@@ -64,4 +71,9 @@ export function enabledFeedSources(
   sources: ReadonlyArray<FeedSource> = FEED_SOURCES
 ): FeedSource[] {
   return sources.filter((s) => s.disabled !== true)
+}
+
+/** `disabled:true` 的源数（顶层 `disabledCount` 的当前配置值；不进 `sources[]`） */
+export function disabledFeedSourceCount(sources: ReadonlyArray<FeedSource> = FEED_SOURCES): number {
+  return sources.filter((s) => s.disabled === true).length
 }

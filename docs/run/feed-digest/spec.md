@@ -4,7 +4,7 @@ status: active
 
 # 前沿每日汇总（feed digest）· 规格
 
-**来源**：店长 2026-12-05 派活单，经用户当日九项裁决修订（见「用户裁决」）。**当前状态（2026-12-05 第二版）**：成品出口以平台「前沿」页为默认（用户以页面形式看原型；推送 / 邮件 / 落文件未被否决）；本版为待复核稿，工作树版本未提交。阶段 1 代码在提交 `7ffeb6dd`，未合并、未推远端。安全基线随本版复核通过后冻结。
+**来源**：店长 2026-12-05 派活单，经用户当日九项裁决修订（见「用户裁决」）。**当前状态（2026-12-05 第二版）**：成品出口以平台「前沿」页为默认（用户以页面形式看原型；推送 / 邮件 / 落文件未被否决）。**内容基线已于 2026-12-05 复核通过并冻结；阶段 2 已按本规格实施**。阶段 1 代码在提交 `7ffeb6dd`，未合并、未推远端。
 
 ## 目标
 
@@ -79,7 +79,7 @@ POST /api/feeds/digest/:date/summary-retry    // 只补该日 pending / failed �
 
 **`POST /api/feeds/digest/:date/summary-retry` 的语义**：只对指定日期（含历史日期，按 `feed_items.digest_date = :date` 选条目）`summaryStatus ∈ {pending, failed}` 的条目重跑摘要，**不重抓 feed、不重写 `ready`**；`:date` 校验同 `GET`（非法 → 400），日期无汇总 → 404。返回 `queued` 为本次入队条数。存在理由：历史日期上失败的摘要若没有补跑入口，页面会显示「失败」却点不到按钮，等于永久留痕而不给修复路径。**`queued` 只计本次新入队**：worker 维护 `queued` / `in-flight` 集合，已在队列或正在跑的条目不重复入队；同一日期连点两次「补摘要」，第二次必须 `queued:0` 且不产生第二次模型调用——这是幂等要求，不是优化。
 
-**契约落地状态（别把本节当已实现）**：第一版契约里只有 `ok / itemCount / error`；本版新增 `skippedCount`、`stale`、`disabledCount`、`via`、`summaryStatus`、`heat`、`summary` 可空、日期列表接口与摘要补跑接口，`packages/shared/src/schemas.ts` 与 `FeedsView.vue` **都还没有**；`feed_items` 也还没有 `heat_points` / `heat_comments` / `heat_checked_at` / `summary_status` / `summary_zh`，`feed_digests` 还没有 `disabled_count`（`FD-2` 迁移在阶段 2）。阶段 2 按本节同批落地：shared schema（`skippedCount` / `stale` 默认 `false`、`disabledCount` 默认 0、`via`/`summaryStatus` 枚举、`heat` 可空、`summary` 可空且 ready 非空、`disabledCount` 读快照）、`store`/路由装配、页面。审查者若要验「契约已落地」，看这段就是未落地。
+**契约落地状态（已落地，2026-12-05 阶段 2）**：本版新增 `skippedCount`、`stale`、`disabledCount`、`via`、`summaryStatus`、`heat`、`summary` 可空、日期列表接口与摘要补跑接口，已在 `packages/shared/src/schemas.ts`、`feeds/store.ts`、`routes/feeds.ts`、`FeedsView.vue` 同批落地；`feed_items` 的 `heat_points` / `heat_comments` / `heat_checked_at` / `summary_status` / `summary_zh` 与 `feed_digests.disabled_count` 由迁移 `FD-2` 落地。审查者验「契约已落地」看对应源文件与迁移。
 
 **实施期补充（不改契约主体，只补未画出的那一态）**：`status:'missing'` 时 `generatedAt` 为
 `null`、`sources` / `items` 为空数组。理由：未生成没有「生成时刻」可给，写空串或伪造时间
@@ -212,9 +212,9 @@ POST /api/feeds/digest/:date/summary-retry    // 只补该日 pending / failed �
 
 **热度查询**：HN Algolia 公开接口按原文 URL 反查，取 `points` / `num_comments`；只对有 `url` 的条目查。归一化、全等过滤、多命中取 max、失败不写 `heat_checked_at` 的完整规则见「排序契约 · HN 反查」——这里不重复，避免两处口径分叉。
 
-## 安全基线（实施口径已定，冻结待复核通过）
+## 安全基线（实施口径已定，2026-12-05 复核通过后冻结）
 
-> **冻结状态**：本节选项、fixture 与停止条件已按 2026-12-05 两轮审查意见修订，但**尚未冻结**——冻结需在本版需求复核通过后由审查者确认。此前任何「已冻结」的引用都是错的；阶段 2 不得以本节「已定」为由启动。
+> **冻结状态**：本节选项、fixture 与停止条件已按 2026-12-05 两轮审查意见修订，并随内容基线复核通过冻结。阶段 2 按本节实施；四条基线在不改库前提下无法同时满足时仍按 §5 停下来退回审查者，不降级跑完一期。
 
 选型 `fast-xml-parser@^5.12.1`：6 个运行时依赖（strnum / is-unsafe / xml-naming / fast-xml-builder / @nodable/entities / path-expression-matcher），解压约 1.3 MB，5.12.1 走 OIDC provenance 发布。**不写「零依赖、体积小」**——那是旧记忆，实测不成立。
 

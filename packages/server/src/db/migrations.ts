@@ -1488,8 +1488,8 @@ ALTER TABLE review_parse_failures_rebuilt RENAME TO review_parse_failures`,
   // 供页面顶部失败横幅读；不是派生自 items 的统计）。
   //
   // 时间列一律 ISO 毫秒 TEXT、**不挂 DEFAULT**（spec §4.2 ⑤-c：记录时间归写入层生成，
-  // 漏传撞 NOT NULL 当场报错）。`published_at` 非空：源无发布时间时由抓取层用抓取时刻
-  // 兜底（契约 `FeedItem.publishedAt` 是字符串，页面不需要「无日期」态）。
+  // 漏传撞 NOT NULL 当场报错）。`published_at` 非空：**缺发布时间/时间非法的条目直接跳过、
+  // 不入库**（不是用抓取时刻兜底——那会把旧条目伪装成今天，废掉 60 天收录闸门）。
   //
   // `digest_date` 是**首次收录日**：`ON CONFLICT(source_id, guid)` 只更新标题/摘要等
   // 内容列、不改它 ⇒ 已收录条目不会在后续日期的汇总里再出现（去重语义的落点）。
@@ -1525,6 +1525,38 @@ ALTER TABLE review_parse_failures_rebuilt RENAME TO review_parse_failures`,
       generated_at TEXT NOT NULL,
       sources_json TEXT NOT NULL
     )`,
+  },
+
+  // ── 票 FD-2 · 热度快照 + 中文摘要 + 禁用源计数 ─────────────────────────
+  //
+  // 全部 `ADD COLUMN`，**不重建 FD-1 已提交的表**（方案 B，见 spec「摘要持久化」）。
+  // 列语义：`summary` 仍是**源描述材料**（FD-1 列名沿用），`summary_zh` 才是生成产物；
+  // `summary_status` 四态由列级 CHECK 兜底。`published_at` 保持 NOT NULL —— 缺时间的
+  // 条目是「不入库」，不是「写 null」。
+  //
+  // `heat_*` 均可空：`heat_checked_at IS NULL` 表示「还没查过/查询失败」，
+  // 重拉时只补查这一批；查过但无全等命中也要写 `heat_checked_at`（见 heat.ts）。
+  {
+    name: 'feed_items 热度快照 + 中文摘要列（FD-2）',
+    ticket: 'FD-2',
+    // 探针：结构已在（例如夹具库已带 FD-2 列但台账缺行）⇒ 只登记、不重跑 ADD COLUMN
+    verify: (db) =>
+      columnExists(db, 'feed_items', 'heat_points') &&
+      columnExists(db, 'feed_items', 'heat_comments') &&
+      columnExists(db, 'feed_items', 'heat_checked_at') &&
+      columnExists(db, 'feed_items', 'summary_status') &&
+      columnExists(db, 'feed_items', 'summary_zh'),
+    sql: `ALTER TABLE feed_items ADD COLUMN heat_points INTEGER;
+      ALTER TABLE feed_items ADD COLUMN heat_comments INTEGER;
+      ALTER TABLE feed_items ADD COLUMN heat_checked_at TEXT;
+      ALTER TABLE feed_items ADD COLUMN summary_status TEXT NOT NULL DEFAULT 'pending' CHECK (summary_status IN ('pending', 'ready', 'failed', 'empty'));
+      ALTER TABLE feed_items ADD COLUMN summary_zh TEXT;`,
+  },
+  {
+    name: 'feed_digests.disabled_count（FD-2）',
+    ticket: 'FD-2',
+    verify: (db) => columnExists(db, 'feed_digests', 'disabled_count'),
+    sql: `ALTER TABLE feed_digests ADD COLUMN disabled_count INTEGER NOT NULL DEFAULT 0`,
   },
 ]
 

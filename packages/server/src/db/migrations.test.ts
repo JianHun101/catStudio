@@ -146,6 +146,13 @@ function makePreLedgerDb(): Database.Database {
   db.exec('ALTER TABLE sessions DROP COLUMN deleted_at')
   db.exec('ALTER TABLE sessions DROP COLUMN archived_at')
   db.exec('DROP TABLE IF EXISTS session_groups')
+  // FD-2 的热度/摘要列也是台账之后追加的：不摘掉，FD-2 的结构探针会报「已成立」而跳过
+  db.exec('ALTER TABLE feed_items DROP COLUMN heat_points')
+  db.exec('ALTER TABLE feed_items DROP COLUMN heat_comments')
+  db.exec('ALTER TABLE feed_items DROP COLUMN heat_checked_at')
+  db.exec('ALTER TABLE feed_items DROP COLUMN summary_status')
+  db.exec('ALTER TABLE feed_items DROP COLUMN summary_zh')
+  db.exec('ALTER TABLE feed_digests DROP COLUMN disabled_count')
   return db
 }
 
@@ -310,12 +317,14 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
     // 「跳过 + 登记」。清单单列一份，别与基线那 3 条混成一锅。
     // T1（分组两轴）里有两条 ADD COLUMN + 建表/换索引，探针判「整条效果是否已齐」；它与
     // 票 7 同属「加列形状」，不是静默失败型。
-    it('追加区探针清单 = 2 条（票 7 加列 + T1 分组结构），与基线三类失败形态不同', () => {
+    it('追加区探针清单 = 4 条（票 7 加列 + T1 分组结构 + FD-2 两笔加列），与基线三类失败形态不同', () => {
       expect(
         MIGRATIONS.filter((m) => m.verify !== undefined && m.baseline !== true).map((m) => m.name)
       ).toEqual([
         'sessions archived_at 列（归档 = 用户态删除）',
         'session_groups 表 + sessions.group_id/deleted_at + 活跃索引替换（T1 分组两轴）',
+        'feed_items 热度快照 + 中文摘要列（FD-2）',
+        'feed_digests.disabled_count（FD-2）',
       ])
     })
 

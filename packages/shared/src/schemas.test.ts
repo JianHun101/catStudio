@@ -285,16 +285,35 @@ describe('EmbeddingConfigSchema', () => {
   })
 })
 
-// ─── 前沿每日汇总（FD-1）──────────────────────────
+// ─── 前沿每日汇总（FD-1 / FD-2）──────────────────
 
 describe('FeedDigestSchema', () => {
   const ready = {
     date: '2026-12-05',
     status: 'ready',
     generatedAt: '2026-12-05T02:00:00.000Z',
+    disabledCount: 1,
     sources: [
-      { id: 'arxiv-cl', name: 'arXiv cs.CL', ok: true, itemCount: 12, error: null },
-      { id: 'qbitai', name: '量子位', ok: false, itemCount: 0, error: 'HTTP 500' },
+      {
+        id: 'arxiv-cl',
+        name: 'arXiv cs.CL',
+        ok: true,
+        itemCount: 12,
+        skippedCount: 2,
+        stale: false,
+        via: 'direct',
+        error: null,
+      },
+      {
+        id: 'qbitai',
+        name: '量子位',
+        ok: false,
+        itemCount: 0,
+        skippedCount: 0,
+        stale: false,
+        via: null,
+        error: 'HTTP 500',
+      },
     ],
     items: [
       {
@@ -304,12 +323,14 @@ describe('FeedDigestSchema', () => {
         title: 'A paper',
         url: 'https://arxiv.org/abs/2412.00001',
         summary: '摘要',
+        summaryStatus: 'ready',
         publishedAt: '2026-12-04T00:00:00.000Z',
+        heat: { points: 1580, comments: 1056 },
       },
     ],
   }
 
-  it('accepts a ready digest with per-source status', () => {
+  it('accepts a ready digest with per-source status and heat', () => {
     expect(FeedDigestSchema.safeParse(ready).success).toBe(true)
   })
 
@@ -318,10 +339,35 @@ describe('FeedDigestSchema', () => {
       date: '2026-12-05',
       status: 'missing',
       generatedAt: null,
+      disabledCount: 1,
       sources: [],
       items: [],
     }
     expect(FeedDigestSchema.safeParse(missing).success).toBe(true)
+  })
+
+  it('新字段缺省时由 default 补齐（老快照 / 老测试向后兼容）', () => {
+    const parsed = FeedDigestSchema.parse({
+      date: '2026-12-05',
+      status: 'missing',
+      generatedAt: null,
+      sources: [{ id: 'a', name: 'A', ok: true, itemCount: 0, error: null }],
+      items: [
+        {
+          id: 1,
+          sourceId: 'a',
+          sourceName: 'A',
+          title: 't',
+          url: 'https://e.com/a',
+          summary: null,
+          summaryStatus: 'pending',
+          publishedAt: '2026-12-04T00:00:00.000Z',
+          heat: null,
+        },
+      ],
+    })
+    expect(parsed.disabledCount).toBe(0)
+    expect(parsed.sources[0]).toMatchObject({ skippedCount: 0, stale: false, via: null })
   })
 
   it('rejects a malformed date / unknown status', () => {
@@ -336,15 +382,35 @@ describe('FeedDigestSchema', () => {
     expect(FeedItemSchema.safeParse({ ...item, url: 'ftp://example.com/a' }).success).toBe(false)
   })
 
-  it('rejects a source status with negative itemCount', () => {
-    expect(
-      FeedSourceStatusSchema.safeParse({
-        id: 'x',
-        name: 'X',
-        ok: true,
-        itemCount: -1,
-        error: null,
-      }).success
-    ).toBe(false)
+  it('rejects a source status with negative itemCount / skippedCount', () => {
+    for (const patch of [{ itemCount: -1 }, { skippedCount: -1 }]) {
+      expect(
+        FeedSourceStatusSchema.safeParse({
+          id: 'x',
+          name: 'X',
+          ok: true,
+          itemCount: 0,
+          skippedCount: 0,
+          stale: false,
+          via: null,
+          error: null,
+          ...patch,
+        }).success
+      ).toBe(false)
+    }
+  })
+
+  it('summary 与 summaryStatus 的联动：ready 必须非空，非 ready 必须 null', () => {
+    const [item] = ready.items
+    expect(FeedItemSchema.safeParse({ ...item, summary: null }).success).toBe(false)
+    expect(FeedItemSchema.safeParse({ ...item, summary: '   ' }).success).toBe(false)
+    for (const status of ['pending', 'failed', 'empty'] as const) {
+      expect(
+        FeedItemSchema.safeParse({ ...item, summaryStatus: status, summary: null }).success
+      ).toBe(true)
+      expect(
+        FeedItemSchema.safeParse({ ...item, summaryStatus: status, summary: '不该有值' }).success
+      ).toBe(false)
+    }
   })
 })

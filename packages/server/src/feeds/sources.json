@@ -2,17 +2,20 @@
   {
     "id": "arxiv-cl",
     "name": "arXiv cs.CL",
-    "url": "https://export.arxiv.org/rss/cs.CL"
+    "url": "https://export.arxiv.org/rss/cs.CL",
+    "timeoutMs": 20000
   },
   {
     "id": "openai-news",
     "name": "OpenAI News",
-    "url": "https://openai.com/news/rss.xml"
+    "url": "https://openai.com/news/rss.xml",
+    "timeoutMs": 20000
   },
   {
     "id": "deepmind-blog",
     "name": "Google DeepMind Blog",
-    "url": "https://deepmind.google/blog/rss.xml"
+    "url": "https://deepmind.google/blog/rss.xml",
+    "timeoutMs": 20000
   },
   {
     "id": "qbitai",

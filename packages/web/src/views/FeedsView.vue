@@ -1,46 +1,217 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import type { FeedDigest } from '@cat-study/shared'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import type { FeedDigest, FeedDigestDate, FeedItem } from '@cat-study/shared'
 import { api } from '@/composables/useApi'
 import { fmtUtcShort } from '@/utils/time'
 
 /**
- * 前沿（FD-1）：每日一次的前沿汇总。
+ * 前沿（FD-1 / FD-2）：每日一次的前沿汇总。
  *
- * 三条不可退化的产品约束（店长派活单）：
- * 1. **每条都带原始链接**——标题是新标签页打开的 `<a>`，`rel="noopener noreferrer"`；
- * 2. **摘要只来自源数据**，本页不调 LLM、不生成、不翻译；
- * 3. **源失败可见**——顶部横幅列出失败源与原因，其余源照常展示；全失败时仍渲染横幅 + 空态。
+ * 五条不可退化的产品约束（spec「目标」）：
+ * 1. **点标题直接打开原文**——标题就是链接，页面不出现「原文」字样、不加箭头；
+ * 2. **摘要是搬运内容的译写**——输入只有标题与源描述；失败/材料不足都如实标注；
+ * 3. **排序不交给模型**——有 HN 记录的前置（按 points），其余按来源分组；前端不重排；
+ * 4. **源失败与被跳过条目都不静默**——失败横幅 + 每源状态行；`skippedCount` 单列；
+ * 5. **技术细节不上正文**——模型名 / 热度来源只进 `title` 悬浮提示。
  *
- * 三态 + 一态：加载 / 空（`status:'missing'`，今日还没生成）/ 正常列表 / 请求失败（可重试）。
+ * 状态：加载 / 请求失败（可重试）/ `missing`（今日还没生成）/ `ready`（含空态与全源失败）。
  * `missing` 是 200 的合法响应，**不是错误**——文案不能写成「加载失败」。
  */
 
 const digest = ref<FeedDigest | null>(null)
+const dates = ref<FeedDigestDate[]>([])
+const selectedDate = ref('')
 const loading = ref(true)
 const error = ref('')
+const notice = ref('')
+const retrying = ref(false)
+const refreshing = ref(false)
 
-/** 失败源（顶部横幅）；`ok:false` 且 error 有值。 */
+let alive = true
+let noticeTimer: ReturnType<typeof setTimeout> | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+
 const failedSources = computed(() => (digest.value?.sources ?? []).filter((s) => !s.ok))
+const directCount = computed(
+  () => (digest.value?.sources ?? []).filter((s) => s.via === 'direct').length
+)
+const mirrorCount = computed(
+  () => (digest.value?.sources ?? []).filter((s) => s.via === 'mirror').length
+)
+const disabledCount = computed(() => digest.value?.disabledCount ?? 0)
 
-/** 成功源数——给页脚的状态行用；全失败时这里会是 0，横幅仍在。 */
-const okSourceCount = computed(() => (digest.value?.sources ?? []).filter((s) => s.ok).length)
+/** 无摘要条目按四态拆开：`empty` 不能算进「失败」（A3 明确要求） */
+const noSummaryStats = computed(() => {
+  const items = digest.value?.items ?? []
+  const failed = items.filter((i) => i.summaryStatus === 'failed').length
+  const empty = items.filter((i) => i.summaryStatus === 'empty').length
+  const pending = items.filter((i) => i.summaryStatus === 'pending').length
+  const ready = items.filter((i) => i.summaryStatus === 'ready').length
+  return { total: items.length, ready, failed, empty, pending, missing: failed + empty + pending }
+})
 
-async function load(): Promise<void> {
-  loading.value = true
-  error.value = ''
-  try {
-    digest.value = await api.getFeedDigest()
-  } catch (err: unknown) {
-    // 请求失败与 missing 是两件事：这里只接非 2xx / 网络错误。
-    error.value = err instanceof Error && err.message ? err.message : '请求失败'
-  } finally {
-    loading.value = false
+/** 热度轨：接口已排好序，这里只切分，不再排序（排序规则只有服务端一处实现） */
+const heatItems = computed<FeedItem[]>(() => (digest.value?.items ?? []).filter((i) => i.heat))
+
+/** 其余条目按来源分组；顺序沿用接口数组顺序（= sources.json 配置顺序） */
+const sourceGroups = computed(() => {
+  const map = new Map<string, { id: string; name: string; items: FeedItem[] }>()
+  for (const item of digest.value?.items ?? []) {
+    if (item.heat) continue
+    const group = map.get(item.sourceId) ?? { id: item.sourceId, name: item.sourceName, items: [] }
+    group.items.push(item)
+    map.set(item.sourceId, group)
+  }
+  return [...map.values()]
+})
+
+const allSourcesFailed = computed(
+  () =>
+    digest.value?.status === 'ready' &&
+    digest.value.items.length === 0 &&
+    digest.value.sources.length > 0 &&
+    digest.value.sources.every((s) => !s.ok)
+)
+
+const selectedLabel = computed(() => digest.value?.date ?? '')
+const canPrev = computed(() => {
+  const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
+  return index >= 0 && index < dates.value.length - 1
+})
+const canNext = computed(() => {
+  const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
+  return index > 0
+})
+
+function flash(message: string): void {
+  notice.value = message
+  if (noticeTimer !== null) clearTimeout(noticeTimer)
+  noticeTimer = setTimeout(() => {
+    notice.value = ''
+    noticeTimer = null
+  }, 6000)
+}
+
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
   }
 }
 
-onMounted(() => {
+async function load(silent = false): Promise<void> {
+  if (!silent) loading.value = true
+  error.value = ''
+  try {
+    const data = await api.getFeedDigest(selectedDate.value || undefined)
+    if (!alive) return
+    digest.value = data
+  } catch (err: unknown) {
+    if (!alive) return
+    // 请求失败与 missing 是两件事：这里只接非 2xx / 网络错误。
+    error.value = err instanceof Error && err.message ? err.message : '请求失败'
+  } finally {
+    if (alive && !silent) loading.value = false
+  }
+}
+
+async function loadDates(): Promise<void> {
+  try {
+    const data = await api.getFeedDigests(60)
+    if (alive) dates.value = data.dates
+  } catch {
+    // 日期列表拿不到不影响看今天；不把整页打成错误态
+    if (alive) dates.value = []
+  }
+}
+
+function onSelect(event: Event): void {
+  selectedDate.value = (event.target as HTMLSelectElement).value
   void load()
+}
+
+function goToday(): void {
+  selectedDate.value = ''
+  void load()
+}
+
+function step(direction: -1 | 1): void {
+  const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
+  if (index < 0) return
+  const next = dates.value[index + direction * -1]
+  if (!next) return
+  selectedDate.value = next.date
+  void load()
+}
+
+/** 轮询直到 `generatedAt` 变化（手动重拉是 202 + 后台跑，没有推送通道） */
+function pollForNewDigest(previousGeneratedAt: string | null): void {
+  stopPolling()
+  let tries = 0
+  pollTimer = setInterval(() => {
+    tries += 1
+    void load(true).then(() => {
+      if (!alive) return
+      const current = digest.value?.status === 'ready' ? digest.value.generatedAt : null
+      if (current !== null && current !== previousGeneratedAt) {
+        stopPolling()
+        refreshing.value = false
+        flash(`今日汇总已生成 · ${digest.value?.items.length ?? 0} 条`)
+      } else if (tries >= 12) {
+        stopPolling()
+        refreshing.value = false
+        flash('重拉仍未完成，请稍后刷新页面查看')
+      }
+    })
+  }, 2000)
+}
+
+async function refresh(sourceId?: string): Promise<void> {
+  if (refreshing.value) return
+  refreshing.value = true
+  const previous = digest.value?.status === 'ready' ? digest.value.generatedAt : null
+  try {
+    await api.refreshFeedDigest({ sourceId, date: selectedDate.value || undefined })
+    flash(sourceId ? '已提交该源重试，正在后台抓取…' : '已提交重新拉取，正在后台抓取…')
+    pollForNewDigest(previous)
+  } catch (err: unknown) {
+    refreshing.value = false
+    flash(err instanceof Error && err.message ? err.message : '重拉失败')
+  }
+}
+
+async function retrySummaries(): Promise<void> {
+  const date = digest.value?.date
+  if (!date || retrying.value) return
+  retrying.value = true
+  try {
+    const result = await api.retryFeedSummaries(date)
+    flash(result.queued > 0 ? `已入队 ${result.queued} 条摘要` : '没有需要补的摘要')
+    setTimeout(() => {
+      if (alive) void load(true).then(() => void loadDates())
+    }, 3000)
+  } catch (err: unknown) {
+    flash(err instanceof Error && err.message ? err.message : '补摘要失败')
+  } finally {
+    retrying.value = false
+  }
+}
+
+function sourceStatusText(source: FeedDigest['sources'][number]): string {
+  if (!source.ok) return source.error || '未知错误'
+  if (source.stale) return '最近更新早于 60 天 · 今日无新增'
+  if (source.itemCount === 0) return '今日无新增'
+  return `${source.itemCount} 条`
+}
+
+onMounted(() => {
+  void Promise.all([load(), loadDates()])
+})
+
+onBeforeUnmount(() => {
+  alive = false
+  stopPolling()
+  if (noticeTimer !== null) clearTimeout(noticeTimer)
 })
 </script>
 
@@ -51,19 +222,52 @@ onMounted(() => {
         <span class="feeds-icon" aria-hidden="true">📰</span>
         <div>
           <h2>前沿</h2>
-          <p class="feeds-sub">每日汇总 · 标题与摘要取自订阅源原文 · 每条可点回原链接核对</p>
+          <p
+            class="feeds-sub"
+            title="摘要由本地 qwen3.8:27b 依据源描述生成；热度来自 Hacker News Algolia，只有 points 参与排序"
+          >
+            每日汇总 · 标题即原链接 · 热度前置，其余按来源
+          </p>
         </div>
       </div>
-      <div v-if="digest?.status === 'ready'" class="feeds-meta">
-        <span>{{ digest.date }}</span>
-        <span v-if="digest.generatedAt">生成于 {{ fmtUtcShort(digest.generatedAt) }}</span>
+      <div class="feeds-meta">
+        <div class="feeds-date-nav">
+          <button
+            type="button"
+            class="feeds-nav-btn"
+            :disabled="!canPrev"
+            aria-label="上一个有汇总的日期"
+            @click="step(-1)"
+          >
+            ‹
+          </button>
+          <select class="feeds-date-select" :value="selectedDate" @change="onSelect">
+            <option value="">今天</option>
+            <option v-for="d in dates" :key="d.date" :value="d.date">
+              {{ d.date }}（{{ d.itemCount }} 条）
+            </option>
+          </select>
+          <button
+            type="button"
+            class="feeds-nav-btn"
+            :disabled="!canNext"
+            aria-label="下一个有汇总的日期"
+            @click="step(1)"
+          >
+            ›
+          </button>
+          <button type="button" class="feeds-today-btn" @click="goToday">今天</button>
+        </div>
+        <span v-if="digest?.generatedAt" class="feeds-generated">
+          生成于 {{ fmtUtcShort(digest.generatedAt) }}
+        </span>
       </div>
     </header>
 
     <div class="feeds-body">
       <div v-if="loading" class="feeds-state" role="status">
         <span class="feeds-spinner" aria-hidden="true"></span>
-        正在加载今日汇总…
+        正在加载汇总…
       </div>
 
       <div v-else-if="error" class="feeds-state feeds-state-error" role="alert">
@@ -72,7 +276,47 @@ onMounted(() => {
       </div>
 
       <template v-else-if="digest">
-        <!-- 源失败横幅：必须在列表之前，且列出「哪个源 + 为什么」——静默吞掉失败源
+        <!-- 状态条：通道汇总 / 已禁用 / 摘要四态 / 代理提示（页面常驻，不弹窗） -->
+        <div class="feeds-statusbar" aria-live="polite">
+          <span v-if="digest.status === 'ready'" class="feeds-status-item">
+            直连 {{ directCount }} · 镜像 {{ mirrorCount }} · 失败 {{ failedSources.length }}
+          </span>
+          <span v-if="disabledCount > 0" class="feeds-status-item">已禁用 {{ disabledCount }}</span>
+          <span v-if="noSummaryStats.missing > 0" class="feeds-status-item">
+            {{ noSummaryStats.missing }} 条无摘要（{{ noSummaryStats.failed }} 失败 ·
+            {{ noSummaryStats.empty }} 源未提供<template v-if="noSummaryStats.pending > 0">
+              · {{ noSummaryStats.pending }} 生成中</template
+            >）
+          </span>
+          <span v-if="failedSources.length > 0" class="feeds-status-item feeds-status-warn">
+            {{ failedSources.length }} 个源未能直连，可能需要代理
+          </span>
+          <span class="feeds-status-actions">
+            <button
+              type="button"
+              class="feeds-action"
+              :disabled="refreshing"
+              title="重跑今日抓取与装配（不重写已生成摘要）"
+              @click="refresh()"
+            >
+              {{ refreshing ? '抓取中…' : '重新拉取' }}
+            </button>
+            <button
+              v-if="noSummaryStats.failed + noSummaryStats.pending > 0"
+              type="button"
+              class="feeds-action"
+              :disabled="retrying"
+              title="只补 pending / failed 摘要，不重抓源、不重写 ready"
+              @click="retrySummaries()"
+            >
+              补摘要 {{ noSummaryStats.failed + noSummaryStats.pending }} 条
+            </button>
+          </span>
+        </div>
+
+        <div v-if="notice" class="feeds-notice" role="status">{{ notice }}</div>
+
+        <!-- 源失败横幅：写在列表之前，列出「哪个源 + 为什么」——静默吞掉失败源
              会让「今天没新闻」与「今天没抓到」看起来一样。 -->
         <div v-if="failedSources.length > 0" class="feeds-banner" role="alert">
           <div class="feeds-banner-title">
@@ -82,44 +326,164 @@ onMounted(() => {
             <li v-for="source in failedSources" :key="source.id">
               <strong>{{ source.name }}</strong>
               <span>{{ source.error || '未知错误' }}</span>
+              <button
+                type="button"
+                class="feeds-inline-retry"
+                :disabled="refreshing"
+                @click="refresh(source.id)"
+              >
+                重试此源
+              </button>
             </li>
           </ul>
         </div>
 
+        <!-- 每源一行状态：跳过条数 / stale 两档文案都必须在页面上有出口 -->
+        <ul v-if="digest.status === 'ready'" class="feeds-sources">
+          <li
+            v-for="source in digest.sources"
+            :key="source.id"
+            class="feeds-source"
+            :class="{ 'feeds-source-failed': !source.ok }"
+          >
+            <span class="feeds-source-name">{{ source.name }}</span>
+            <span class="feeds-source-via">{{
+              source.via === 'mirror' ? '镜像' : source.via === 'direct' ? '直连' : '失败'
+            }}</span>
+            <span class="feeds-source-count">{{ sourceStatusText(source) }}</span>
+            <span v-if="source.ok && source.skippedCount > 0" class="feeds-source-skipped">
+              {{ source.skippedCount }} 条缺发布时间已跳过
+            </span>
+          </li>
+        </ul>
+
         <div v-if="digest.status === 'missing'" class="feeds-state">
           <p>今日汇总还没生成（{{ digest.date }}）。</p>
-          <p class="feeds-hint">server 启动后 10 秒内会自动跑第一次；也可稍后刷新本页。</p>
+          <p class="feeds-hint">
+            server 启动流程完成后 60 秒会在后台检查并生成；也可以点上方「重新拉取」。
+          </p>
+        </div>
+
+        <div v-else-if="allSourcesFailed" class="feeds-state feeds-state-error">
+          <p>今日汇总已尝试抓取，但所有源都失败了。</p>
+          <p class="feeds-hint">失败原因见上方横幅；不会自动重试，可点「重新拉取」或单源重试。</p>
         </div>
 
         <div v-else-if="digest.items.length === 0" class="feeds-state">
           <p>今日汇总已生成，但没有任何新条目。</p>
-          <p class="feeds-hint">已收录过的条目不会重复出现；源失败时请先看顶部横幅。</p>
+          <p class="feeds-hint">已收录过的条目不会重复出现；源状态见上方每源一行。</p>
         </div>
 
-        <ul v-else class="feeds-list">
-          <li v-for="item in digest.items" :key="item.id" class="feed-item">
-            <a
-              class="feed-item-title"
-              :href="item.url"
-              target="_blank"
-              rel="noopener noreferrer"
-              :title="`在新标签页打开原文：${item.url}`"
-            >
-              {{ item.title }}
-            </a>
-            <div class="feed-item-meta">
-              <span class="feed-item-source">{{ item.sourceName }}</span>
-              <time :datetime="item.publishedAt">{{ fmtUtcShort(item.publishedAt) }}</time>
-            </div>
-            <p v-if="item.summary" class="feed-item-summary">{{ item.summary }}</p>
-          </li>
-        </ul>
+        <template v-else>
+          <!-- 热度轨：接口已按 points 排好；这里只按名次给前三条更大字号 -->
+          <section v-if="heatItems.length > 0" class="feeds-heat" aria-label="热度">
+            <h3 class="feeds-section-title">
+              热度
+              <span
+                class="feeds-section-note"
+                title="排序依据：Hacker News points 降序；comments 只展示"
+              >
+                HN 讨论度前置
+              </span>
+            </h3>
+            <ol class="feeds-heat-list">
+              <li
+                v-for="(item, index) in heatItems"
+                :key="item.id"
+                class="heat-item"
+                :class="{ 'heat-item-top': index < 3 }"
+              >
+                <span class="heat-rank">{{ index + 1 }}</span>
+                <div class="heat-main">
+                  <a
+                    class="feed-item-title"
+                    :href="item.url"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    :title="`在新标签页打开链接：${item.url}`"
+                  >
+                    {{ item.title }}
+                  </a>
+                  <div class="feed-item-meta">
+                    <span class="feed-item-source">{{ item.sourceName }}</span>
+                    <span
+                      class="heat-badge"
+                      :title="`Hacker News ${item.heat?.points} points · ${item.heat?.comments} 评论`"
+                    >
+                      🔥 {{ item.heat?.points }} points · {{ item.heat?.comments }} 评论
+                    </span>
+                    <time :datetime="item.publishedAt">{{ fmtUtcShort(item.publishedAt) }}</time>
+                  </div>
+                  <p
+                    v-if="item.summaryStatus === 'ready' && item.summary"
+                    class="feed-item-summary"
+                    :title="'摘要由本地 qwen3.8:27b 依据源描述生成'"
+                  >
+                    {{ item.summary }}
+                  </p>
+                  <p v-else-if="item.summaryStatus === 'pending'" class="feed-item-summary muted">
+                    摘要生成中…
+                  </p>
+                  <p v-else-if="item.summaryStatus === 'failed'" class="feed-item-summary muted">
+                    无摘要
+                  </p>
+                  <p v-else class="feed-item-summary muted">源未提供摘要</p>
+                </div>
+              </li>
+            </ol>
+          </section>
+
+          <!-- 其余条目按来源分组（组顺序 = sources.json 配置顺序） -->
+          <section
+            v-for="group in sourceGroups"
+            :key="group.id"
+            class="feeds-group"
+            :aria-label="group.name"
+          >
+            <h3 class="feeds-section-title">
+              {{ group.name }}
+              <span class="feeds-section-note">{{ group.items.length }} 条</span>
+            </h3>
+            <ul class="feeds-list">
+              <li v-for="item in group.items" :key="item.id" class="feed-item">
+                <a
+                  class="feed-item-title"
+                  :href="item.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  :title="`在新标签页打开链接：${item.url}`"
+                >
+                  {{ item.title }}
+                </a>
+                <div class="feed-item-meta">
+                  <span class="feed-item-source">{{ item.sourceName }}</span>
+                  <time :datetime="item.publishedAt">{{ fmtUtcShort(item.publishedAt) }}</time>
+                </div>
+                <p
+                  v-if="item.summaryStatus === 'ready' && item.summary"
+                  class="feed-item-summary"
+                  :title="'摘要由本地 qwen3.8:27b 依据源描述生成'"
+                >
+                  {{ item.summary }}
+                </p>
+                <p v-else-if="item.summaryStatus === 'pending'" class="feed-item-summary muted">
+                  摘要生成中…
+                </p>
+                <p v-else-if="item.summaryStatus === 'failed'" class="feed-item-summary muted">
+                  无摘要
+                </p>
+                <p v-else class="feed-item-summary muted">源未提供摘要</p>
+              </li>
+            </ul>
+          </section>
+        </template>
 
         <footer v-if="digest.status === 'ready'" class="feeds-footer">
-          本期 {{ digest.items.length }} 条 · {{ okSourceCount }}/{{
-            digest.sources.length
+          本期 {{ digest.items.length }} 条 · 摘要 {{ noSummaryStats.ready }}/{{
+            noSummaryStats.total
           }}
-          个源成功
+          条就绪 · 直连 {{ directCount }} / 镜像 {{ mirrorCount }} /
+          {{ digest.sources.length }} 个源参与
         </footer>
       </template>
     </div>
@@ -175,10 +539,50 @@ onMounted(() => {
 .feeds-meta {
   flex-shrink: 0;
   display: flex;
+  align-items: center;
   gap: 12px;
   font-size: 12px;
   color: var(--text-muted);
   white-space: nowrap;
+}
+
+.feeds-date-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.feeds-nav-btn,
+.feeds-today-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.feeds-nav-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.feeds-nav-btn:hover:not(:disabled),
+.feeds-today-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.feeds-date-select {
+  padding: 2px 6px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-raised);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 12px;
 }
 
 .feeds-body {
@@ -189,7 +593,59 @@ onMounted(() => {
   width: 100%;
   max-width: 860px;
   margin: 0 auto;
-  padding: 20px 28px 32px;
+  padding: 16px 28px 32px;
+}
+
+/* ─── 状态条 / 通知 ─────────────────────────── */
+
+.feeds-statusbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin-bottom: 12px;
+  padding: 9px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.feeds-status-warn {
+  color: #d99a2b;
+}
+
+.feeds-status-actions {
+  margin-left: auto;
+  display: flex;
+  gap: 8px;
+}
+
+.feeds-action {
+  padding: 3px 10px;
+  border: 1px solid var(--accent-text);
+  border-radius: var(--radius-sm);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
+
+.feeds-action:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.feeds-notice {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-hover);
+  font-size: 12px;
+  color: var(--text-primary);
 }
 
 /* ─── 状态块 ───────────────────────────── */
@@ -251,10 +707,10 @@ onMounted(() => {
   color: var(--text-on-accent);
 }
 
-/* ─── 源失败横幅 ───────────────────────── */
+/* ─── 源失败横幅 / 每源状态 ─────────────────── */
 
 .feeds-banner {
-  margin-bottom: 18px;
+  margin-bottom: 14px;
   padding: 12px 14px;
   border: 1px solid rgba(224, 85, 106, 0.35);
   border-radius: var(--radius-md);
@@ -281,15 +737,106 @@ onMounted(() => {
   color: var(--text-primary);
 }
 
-/* ─── 条目列表 ─────────────────────────── */
+.feeds-inline-retry {
+  margin-left: 8px;
+  padding: 1px 7px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-family: inherit;
+  cursor: pointer;
+}
 
+.feeds-sources {
+  list-style: none;
+  margin: 0 0 18px;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.feeds-source {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.feeds-source-name {
+  color: var(--text-secondary);
+}
+
+.feeds-source-via {
+  padding: 0 5px;
+  border-radius: 999px;
+  background: var(--bg-hover);
+}
+
+.feeds-source-failed .feeds-source-via {
+  color: #e0556a;
+}
+
+.feeds-source-skipped {
+  color: #d99a2b;
+}
+
+/* ─── 区块 / 列表 ─────────────────────────── */
+
+.feeds-section-title {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 20px 0 10px;
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.feeds-section-note {
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--text-muted);
+}
+
+.feeds-heat-list,
 .feeds-list {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 10px;
+}
+
+.heat-item {
+  display: flex;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-raised);
+}
+
+.heat-item-top {
+  border-color: rgba(217, 154, 43, 0.45);
+}
+
+.heat-rank {
+  flex-shrink: 0;
+  width: 22px;
+  font-size: 15px;
+  font-weight: 700;
+  color: #d99a2b;
+  text-align: right;
+}
+
+.heat-main {
+  flex: 1;
+  min-width: 0;
 }
 
 .feed-item {
@@ -316,6 +863,7 @@ onMounted(() => {
 .feed-item-meta {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 10px;
   margin-top: 5px;
   font-size: 11px;
@@ -323,11 +871,14 @@ onMounted(() => {
 }
 
 .feed-item-source {
-  /* 来源是一枚轻量标签，不与标题抢层级 */
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--bg-hover);
   color: var(--text-secondary);
+}
+
+.heat-badge {
+  color: #d99a2b;
 }
 
 .feed-item-summary {
@@ -339,8 +890,13 @@ onMounted(() => {
   word-break: break-word;
 }
 
+.feed-item-summary.muted {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 .feeds-footer {
-  margin-top: 22px;
+  margin-top: 24px;
   padding-top: 14px;
   border-top: 1px solid var(--border-subtle);
   font-size: 11px;
