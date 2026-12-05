@@ -1,6 +1,6 @@
 # A3 真机自证附证（2026-12-05）
 
-对象：本轮返工（`8881312` 之后：`index.ts` 调度注释同型漏扫、CLI `--date` 无值与 `--force --summary-only` 参数面、`cli-run.ts` 接线测试、证据文案对齐；父提交 `8881312`）。
+对象：本轮返工提交 `be5c7dbd`（`8881312` 之后：`index.ts` 调度注释同型漏扫、CLI `--date` 无值与 `--force --summary-only` 参数面、`cli-run.ts` 接线测试、证据文案对齐；父提交 `8881312`）。
 数据：worktree 的 dev 库 `packages/server/data/cat-study-dev.db`（只读查询，不改库；A2 的 CLI 重跑会刷新当日快照，见 §2.5）。
 
 ## 1. 截图
