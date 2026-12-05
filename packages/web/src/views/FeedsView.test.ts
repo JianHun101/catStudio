@@ -2,7 +2,7 @@
 // 挂载测试需要 DOM（mount + trigger），文件级环境注释与 EvaluationView.test.ts 同款。
 import { describe, it, expect, beforeEach, vi } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import type { FeedDigest } from '@cat-study/shared'
+import type { FeedDigest, FeedItem } from '@cat-study/shared'
 import source from './FeedsView.vue?raw'
 import FeedsView from './FeedsView.vue'
 import { api } from '@/composables/useApi'
@@ -118,11 +118,22 @@ const readyDigest: FeedDigest = {
 describe('FeedsView 静态结构（?raw）', () => {
   it('标题与产品约束文案：前沿 / 标题即原链接 / 技术细节只进 title', () => {
     expect(source).toContain('class="feeds-view" aria-label="前沿"')
-    expect(source).toContain('<h2>前沿</h2>')
-    expect(source).toContain('标题即原链接')
+    expect(source).toContain('<h1>前沿</h1>')
+    // 原型 B 的副题（「标题即原链接」的可见表述）
+    expect(source).toContain('点标题直接跳转')
     expect(source).toContain('qwen3.8:27b')
     // 禁止在页面里另写一套时间解析（唯一入口是 utils/time.ts）
     expect(source).toContain('fmtUtcShort')
+  })
+
+  it('版式契约（原型 B）：满宽 1680、双栏 1fr + 300px、hero 3 行 / 卡片 2 行截断', () => {
+    // 旧实现是 860px 居中窄列，1440 视口下白扔 38% 宽度
+    expect(source).not.toContain('max-width: 860px')
+    expect(source).toContain('max-width: 1680px')
+    expect(source).toContain('grid-template-columns: minmax(0, 1fr) 300px')
+    expect(source).toContain('-webkit-line-clamp: 3')
+    expect(source).toContain('-webkit-line-clamp: 2')
+    expect(source).toContain('var(--font-serif)')
   })
 
   it('条目链接新标签打开且隔离 opener；不用 v-html', () => {
@@ -190,6 +201,62 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.text()).toContain('1580 points')
     // 页头「最近更新」：A3 ready 截图被固定评估横幅遮住，这行由单测兜住
     expect(wrapper.get('.feeds-generated').text()).toContain('最近更新')
+  })
+
+  it('头版版式：第 1 名 hero、第 2/3 名并排次条、第 4 名起进两列卡片；右栏有今日数字', async () => {
+    const extraHeat: FeedItem[] = Array.from({ length: 4 }, (_, i) => ({
+      id: 100 + i,
+      sourceId: 'arxiv-cl',
+      sourceName: 'arXiv cs.CL',
+      title: `Heat paper ${i + 4}`,
+      url: `https://arxiv.org/abs/${i + 4}`,
+      summary: `第 ${i + 4} 条的热度摘要。`,
+      summaryStatus: 'ready',
+      publishedAt: '2026-12-04T00:00:00.000Z',
+      heat: { points: 40 - i, comments: 3 },
+    }))
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      items: [...readyDigest.items.slice(0, 2), ...extraHeat, ...readyDigest.items.slice(2)],
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    // 6 条有 HN 记录：1 hero + 2 次条 + 3 卡片（第 4 名起）
+    expect(wrapper.findAll('.feeds-hero-main')).toHaveLength(1)
+    expect(wrapper.findAll('.feeds-hero-sub article')).toHaveLength(2)
+    expect(wrapper.findAll('.feeds-card')).toHaveLength(3)
+    expect(wrapper.findAll('.feeds-rank').map((n) => n.text())).toEqual([
+      '01',
+      '02',
+      '03',
+      '04',
+      '05',
+      '06',
+    ])
+
+    const stats = wrapper.get('.feeds-side').text()
+    expect(stats).toContain('今日数字')
+    expect(stats).toContain('收录条目')
+    expect(stats).toContain('有 HN 讨论')
+    expect(stats).toContain('源成功')
+    expect(stats).toContain('摘要完成')
+    expect(wrapper.findAll('.feeds-stat')).toHaveLength(4)
+  })
+
+  it('按来源浏览：组头 = 源名 + N 条；缩排行标题即链接', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const head = wrapper.get('.feeds-group-head').text()
+    expect(head).toContain('量子位')
+    expect(head).toContain('2 条')
+
+    const rows = wrapper.findAll('.feeds-group .feed-item')
+    expect(rows).toHaveLength(2)
+    expect(rows[0].get('a.feed-item-title').attributes('href')).toBe('https://qbitai.com/1')
+    expect(rows[0].get('a.feed-item-title').attributes('target')).toBe('_blank')
   })
 
   it('摘要四态：ready / failed 显示无摘要 / empty 显示源未提供 / pending 显示生成中；empty 不算失败', async () => {

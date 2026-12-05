@@ -206,9 +206,6 @@ onUnmounted(() => {
     </button>
   </div>
 
-  <!-- 全局评估告警横幅（自包含：自己拉 l1-metrics；破线才渲染） -->
-  <EvalAlertBanner @open-eval="openEval" />
-
   <div class="app-root">
     <!-- 52px 图标轨道（T4：从 .app-layout 内部提到根级常驻）：logo + 会话/追踪/评估 + 底部设置。
          全局入口从旧「会话栏底部 footer」上移到此处——会话栏可整栏收起，轨道不能；
@@ -297,6 +294,11 @@ onUnmounted(() => {
          轨道在这一层**之外** ⇒ 打开覆盖层不再吃掉轨道（T4 病灶）。
          覆盖层从 fixed inset 0 改为本列的弹性块（各自根元素 flex:1），故它们不再盖住轨道。 -->
     <div class="app-main">
+      <!-- 全局评估告警横幅（自包含：自己拉 l1-metrics；破线才渲染）。
+           文档流而非 fixed：fixed 会盖住前沿页头（header top=0、h≈79，告警条 top=8、h≈64），
+           改为 .app-main 的第一个孩子，把内容推下去。 -->
+      <EvalAlertBanner @open-eval="openEval" />
+
       <SettingsView v-if="showSettings" />
 
       <EvaluationView v-else-if="showEval" />
