@@ -78,6 +78,8 @@ POST /api/feeds/digest/refresh                // 手动重拉（仅今天；历�
 
 **`status:'ready'` 不保证有内容**：全源失败也必须写 `feed_digests` 行（`generatedAt` 非空、`sources` 全 `ok:false`、`items:[]`），接口返回 `ready` 而不是 `missing`。`missing` 只表示「从未尝试 / 尚未生成」。否则 A4 的全失败场景会退化成 `missing`，页面显示「今天还没生成」，把「抓过但全挂了」误报成「没抓」。全失败后调度器当天不再自动重试，由用户手动重拉。
 
+**「失败日不自动重试」的精确边界**：`scheduler.ts` 的 `attemptedDate` 只在**进程内**记忆「本进程已尝试过今天」，用来压住小时 tick 重复跑同一失败日；**已写 `feed_digests` 行**的失败日，无论进程是否重启都不会再自动重试（判据是表里有该日行）。**未写行的失败**（`runFeedDigest` 在写行之前抛错）不受此保护——进程重启后的 60s 首跑会再试一次，这是启动检查本身，不是小时 tick 自动重试。
+
 **`skippedCount` 的语义**：只计「因缺发布时间或日期解析失败而跳过」的条数；`error` 只承载失败原因（`ok:false` 时非空），`ok:true` 时 `error` 恒为 `null`。两者不许混用——`error` 同时承载降级提示时，只筛 `!ok` 的页面会把提示整段吞掉。`skippedCount` 缺省为 0，老数据/老测试按 0 处理。
 
 **`stale` 的语义**：`ok:true`、**本次该源 feed 至少返回 1 条、且这些条目全部早于 60 天窗口（即窗口内没有候选，`itemCount:0`）**时为 `true`。feed 本身合法返回 0 条时 `stale:false`（没有「最近更新」可判断），页面只显示「今日无新增」。页面在该源行渲染「最近更新早于 60 天 · 今日无新增」。`itemCount:0` 还有第二种来源——**窗口内有候选但全部已收录**（源昨天更新、今天没新条），此时 `stale:false`，页面只渲染「今日无新增」。`stale:true` 的 0 与 `stale:false` 的 0 必须能区分，否则页面对「为什么是 0 条」没有任何说法；`ok:false` 时 `stale` 恒为 `false`（失败由 `error` 表达）。缺省 `false`。
@@ -176,7 +178,7 @@ POST /api/feeds/digest/refresh                // 手动重拉（仅今天；历�
 - **提醒**：存在失败源时，页面常驻提示「N 个源未能直连，可能需要代理」；拉取完成推一条页内通知（不弹窗）；失败不自动重试、不反复打扰。
 - **手动重拉**：页面「重新拉取」按钮触发当天重跑；已成功的源与已入库条目不重复抓、不重复摘要。
 - **历史日期的摘要补跑**：查历史日期时，若存在 `summaryStatus ∈ {pending, failed}` 的条目，页面显示「补摘要 N 条」按钮，走 `POST /api/feeds/digest/:date/summary-retry`——只补该日摘要，不重抓源、不动已 `ready` 的条目。当天与历史日期共用同一个补跑入口，不另造第二套逻辑。**「重新拉取」与「补摘要」是两个动作**：前者重跑抓取与装配，后者只补摘要；页面文案分开，不合并成一个按钮。
-- **CLI 的日期边界**：`feeds:fetch` 全量跑**只允许今天**；`--date` 指向非今天且没带 `--summary-only` → exit 1。历史 `digest_date` 是只读快照，用当前 feed 重灌会不可逆地污染历史（与 HTTP 的 `refresh` 今天-only 同源，两个入口不能一堵一漏）。历史日期只允许 `--summary-only --date=…`，它只补摘要、不抓 feed、不写 `digest_date`。判定抽在 `feeds/cli-args.ts::checkCliDate`，单测覆盖。
+- **CLI 的日期边界**：`feeds:fetch` 全量跑**只允许今天**；`--date` 指向非今天且没带 `--summary-only` → exit 1。历史 `digest_date` 是只读快照，用当前 feed 重灌会不可逆地污染历史（与 HTTP 的 `refresh` 今天-only 同源，两个入口不能一堵一漏）。历史日期只允许 `--summary-only --date=…`，它只补摘要、不抓 feed、不写 `digest_date`。判定抽在 `feeds/cli-args.ts::checkCliDate`，单测覆盖。**参数面另外两条显式拒绝**（不静默降级）：`--date` 后无值或紧跟另一个 flag → `--date requires a value`，不得退化成「今天全量跑」；`--force` 与 `--summary-only` 同用 → 报错（`--force` 对补摘要无意义，静默忽略会让人以为强制重跑了）。接线由 `feeds/cli-run.ts::runCli` 承担，`cli-run.test.ts` 注入 `today` 断言 exit 1 且拒绝发生在 `initDb()` 之前。
 
 ## 历史视图与 60 天窗口
 

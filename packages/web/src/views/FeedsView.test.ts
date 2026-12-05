@@ -188,6 +188,8 @@ describe('FeedsView 挂载', () => {
     expect(link.attributes('rel')).toBe('noopener noreferrer')
     expect(wrapper.text()).toContain('热度条目的中文摘要。')
     expect(wrapper.text()).toContain('1580 points')
+    // 页头「最近更新」：A3 ready 截图被固定评估横幅遮住，这行由单测兜住
+    expect(wrapper.get('.feeds-generated').text()).toContain('最近更新')
   })
 
   it('摘要四态：ready / failed 显示无摘要 / empty 显示源未提供 / pending 显示生成中；empty 不算失败', async () => {

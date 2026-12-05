@@ -25,6 +25,18 @@ describe('feeds/cli-args · parseCliArgs', () => {
     expect(parseCliArgs(['--date=2026-02-30'])).toMatch(/invalid --date/)
     expect(parseCliArgs(['--nope'])).toMatch(/unknown argument/)
   })
+
+  it('--date 在末尾或紧跟另一个 flag → 错误，不退化成今天全量跑（P3-1）', () => {
+    expect(parseCliArgs(['--date'])).toMatch(/--date requires a value/)
+    expect(parseCliArgs(['--date', '--force'])).toMatch(/--date requires a value/)
+  })
+
+  it('--force 与 --summary-only 组合 → 错误（force 对补摘要无意义，P3-4）', () => {
+    expect(parseCliArgs(['--force', '--summary-only'])).toMatch(/cannot be combined/)
+    expect(parseCliArgs(['--force', '--summary-only', `--date=${TODAY}`])).toMatch(
+      /cannot be combined/
+    )
+  })
 })
 
 describe('feeds/cli-args · checkCliDate（P2-B）', () => {

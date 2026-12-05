@@ -35,7 +35,12 @@ export function parseCliArgs(argv: ReadonlyArray<string>): CliArgs | string {
       continue
     }
     if (arg === '--date') {
-      args.date = argv[i + 1]
+      const value = argv[i + 1]
+      // `--date` 在末尾或后面紧跟另一个 flag：不能静默退化成「今天全量跑」
+      if (value === undefined || value.startsWith('--')) {
+        return '--date requires a value (YYYY-MM-DD)'
+      }
+      args.date = value
       i += 1
       continue
     }
@@ -44,6 +49,11 @@ export function parseCliArgs(argv: ReadonlyArray<string>): CliArgs | string {
       continue
     }
     return `unknown argument: ${arg}`
+  }
+  if (args.summaryOnly && args.force) {
+    // `--summary-only` 不抓 feed，`--force` 对它没有意义——静默忽略会让调用方
+    // 以为「强制重跑了」，参数面直接拒绝（P3-4）
+    return '--force cannot be combined with --summary-only'
   }
   if (args.date !== undefined && !isValidDigestDate(args.date)) {
     return `invalid --date: ${args.date} (expected YYYY-MM-DD)`

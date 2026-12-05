@@ -1,6 +1,6 @@
 # A3 真机自证附证（2026-12-05）
 
-对象：返工提交 `8881312`（P2-A 调度复述 / P2-B CLI 历史日期拦截 / P3 1–8 同批扫；父提交 `4028dc49`）。
+对象：本轮返工（`8881312` 之后：`index.ts` 调度注释同型漏扫、CLI `--date` 无值与 `--force --summary-only` 参数面、`cli-run.ts` 接线测试、证据文案对齐；父提交 `8881312`）。
 数据：worktree 的 dev 库 `packages/server/data/cat-study-dev.db`（只读查询，不改库；A2 的 CLI 重跑会刷新当日快照，见 §2.5）。
 
 ## 1. 截图
@@ -13,13 +13,16 @@
   `non_http_url=0`、`disabledCount=1`、`generatedAt=2026-12-05T08:06:08.271Z`；
   `GET /api/feeds/digests?days=60` → `dates=2`、`today=2026-12-05`。
 - 生成方式：vite dev（5199）+ Playwright 拦截 `/api/feeds/**` 并回填上述真实响应，页面本身是真实前端；
-  截图可见「最近更新」标签、直连 4 · 失败 2、已禁用 1、源失败横幅、热度轨与来源分组。
+  截图**从状态条开始**——顶部被同机真实 server 的固定「评估告警」条遮挡，页头含 `feeds-meta` 的
+  「最近更新」标签未入画。该标签由 `FeedsView.test.ts` 的「ready 态渲染最近更新时间」用例断言；
+  截图里可见的是：直连 4 · 失败 2、已禁用 1、36 条无摘要四态、源失败横幅、热度轨（含 3 条头条字号层级）与来源分组。
 - 注：页面顶部「评估告警」条来自同机真实 server 的其它接口，不是本功能。
 
 ### 1.2 空态
 
 - 路径：`docs/run/feed-digest/a3-feeds-empty.png`
-- 条件：接口返回 `status:'missing'`、`sources:[]`、`items:[]`；页面显示「今日汇总尚未生成（2026-12-05）」+ 每小时检查说明，不显示「加载失败」。
+- 条件：接口返回 `status:'missing'`、`sources:[]`、`items:[]`；页面显示「今日汇总还没生成（2026-12-05）」
+  （代码 `FeedsView.vue` 的原串是「汇总还没生成」）＋每小时检查说明，不显示「加载失败」。
 - 生成方式：vite dev + Playwright 路由拦截 `/api/feeds/digest*`，只替换接口响应，页面本身是真实构建产物；不是组件单测截图。
 
 ## 2. 摘要抽检（随机 3 条：`ORDER BY RANDOM() LIMIT 3`）
@@ -75,6 +78,8 @@
 `node --import tsx src/feeds/cli.ts --date=2026-12-04 --no-summary` → exit 1，
 输出 `--date 2026-12-04 is only allowed with --summary-only: full runs are today-only …`；
 `--summary-only --date=2026-12-04` 仍走补摘要路径（单测 `feeds/cli-args.test.ts` 覆盖）。
+本轮新增的参数面拒绝（`--date` 无值、`--force --summary-only`）实跑均为 exit 1，接线由
+`feeds/cli-run.test.ts` 断言「exit 1 且 `initDb()` 零调用」。
 
 ## 3. A4 证据口径
 

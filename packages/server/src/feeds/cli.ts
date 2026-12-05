@@ -1,5 +1,5 @@
 /**
- * 前沿汇总 CLI（票 FD-1-S2，`feeds:fetch`）。
+ * 前沿汇总 CLI 进程入口（票 FD-1-S2，`feeds:fetch`）。
  *
  * 用法（`packages/server` 目录下）：
  *   node --import tsx src/feeds/cli.ts [--force] [--date=YYYY-MM-DD] [--no-summary]
@@ -14,80 +14,12 @@
  *
  * 退出码：参数非法 / 无汇总走 1；单源失败**不**让进程失败（全源失败也写 ready 行，
  * 这正是 A4 要验证的路径）。
+ *
+ * 本文件只做进程接线；执行体在 `cli-run.ts`（可注入 `today`，供接线级单测）。
  */
-import '../env.js'
-import { initDb } from '../db/index.js'
-import { checkCliDate, parseCliArgs } from './cli-args.js'
-import { localDateString } from './date.js'
-import { runFeedDigest } from './digest.js'
-import { getFeedDigest, getFeedItemsByDate } from './store.js'
-import { __flushSummaries, enqueueSummaryRun } from './summary.js'
+import { runCli } from './cli-run.js'
 
-async function main(): Promise<number> {
-  const parsed = parseCliArgs(process.argv.slice(2))
-  if (typeof parsed === 'string') {
-    console.error(`[feeds-cli] ${parsed}`)
-    return 1
-  }
-
-  const today = localDateString()
-  const dateError = checkCliDate(parsed, today)
-  if (dateError !== null) {
-    console.error(`[feeds-cli] ${dateError}`)
-    return 1
-  }
-
-  initDb()
-  const date = parsed.date ?? today
-
-  if (parsed.summaryOnly) {
-    if (getFeedDigest(date) === undefined) {
-      console.error(`[feeds-cli] no feed digest for ${date}; run without --summary-only first`)
-      return 1
-    }
-    const queued = enqueueSummaryRun(date)
-    console.log(`[feeds-cli] summary-retry date=${date} queued=${queued}`)
-    await __flushSummaries()
-    console.log(`[feeds-cli] summary-retry finished date=${date}`)
-    return 0
-  }
-
-  const result = await runFeedDigest({
-    date,
-    force: parsed.force,
-    enqueueSummaries: !parsed.noSummary,
-  })
-
-  if (!result.created) {
-    console.log(`[feeds-cli] digest already exists for ${date}; use --force to rerun`)
-  }
-  for (const source of result.sources) {
-    const state = source.ok ? 'ok' : 'FAIL'
-    console.log(
-      `[feeds-cli] ${state.padEnd(4)} ${source.id} via=${source.via ?? 'null'} items=${source.itemCount} skipped=${source.skippedCount} stale=${source.stale}` +
-        (source.error ? ` error=${source.error}` : '')
-    )
-  }
-  console.log(
-    `[feeds-cli] date=${result.date} items=${getFeedItemsByDate(result.date).length} sources_ok=${result.sources.filter((s) => s.ok).length}/${result.sources.length}`
-  )
-
-  if (!parsed.noSummary) {
-    // runFeedDigest 已异步入队；这里等它跑完，CLI 退出前摘要已落库
-    enqueueSummaryRun(date)
-    await __flushSummaries()
-    const rows = getFeedItemsByDate(date)
-    const counts = { ready: 0, pending: 0, failed: 0, empty: 0 }
-    for (const row of rows) counts[row.summary_status] += 1
-    console.log(
-      `[feeds-cli] summaries ready=${counts.ready} pending=${counts.pending} failed=${counts.failed} empty=${counts.empty}`
-    )
-  }
-
-  return 0
-}
-
-main()
+runCli(process.argv.slice(2))
   .then((code) => {
     process.exitCode = code
   })

@@ -360,9 +360,9 @@ async function main(): Promise<void> {
   // （EventEmitter 随进程销毁，但显式解绑防热启动/测试进程内多实例的重复触发）
   const stopOneBotOutbound = startOneBotOutbound()
 
-  // 前沿每日汇总调度器（FD-1）：启动流程完成后 60s 后台检查当天是否已生成；
-  // 不设小时 tick（失败只标注、由用户手动重拉）。probe 模式 / `FEEDS_ENABLED=0`
-  // 的跳过发生在函数内部（各记一行日志），本处不重复判断。
+  // 前沿每日汇总调度器（FD-1）：启动流程完成后 60s 首跑 + 每小时检查一次
+  // 「当天是否已生成」（跨天由此补上；已是 ready 的日期跳过，失败只标注、不自动重试）。
+  // probe 模式 / `FEEDS_ENABLED=0` 的跳过发生在函数内部（各记一行日志），本处不重复判断。
   const stopFeedsScheduler = startFeedsScheduler()
 
   // W1 L1 聚合定时器：每小时跑一轮八口径聚合 + 滞回告警判定（同步函数，
