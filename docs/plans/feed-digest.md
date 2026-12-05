@@ -1,10 +1,23 @@
 ---
-status: active
+type: plan
+date: 2026-12-05
+status: final
+evidence:
+  - kind: commit
+    ref: 508512d4
+  - kind: file
+    ref: packages/shared/src/schemas.ts
+  - kind: file
+    ref: packages/server/src/db/migrations.ts
+  - kind: file
+    ref: packages/server/src/feeds/scheduler.ts
+  - kind: file
+    ref: packages/web/src/views/FeedsView.vue
 ---
 
 # 前沿每日汇总（feed digest）· 规格
 
-**来源**：店长 2026-12-05 派活单，经用户当日九项裁决修订（见「用户裁决」）。**当前状态（2026-12-05 第二版）**：成品出口以平台「前沿」页为默认（用户以页面形式看原型；推送 / 邮件 / 落文件未被否决）。**内容基线已于 2026-12-05 复核通过并冻结；阶段 2 已按本规格实施**。阶段 1 代码在提交 `7ffeb6dd`，未合并、未推远端。
+**来源**：店长 2026-12-05 派活单，经用户当日九项裁决修订（见「用户裁决」）。**当前状态（2026-12-05 收口）**：成品出口以平台「前沿」页为默认（用户以页面形式看原型；推送 / 邮件 / 落文件未被否决）。内容基线已于 2026-12-05 复核通过并冻结；代码审查通过（功能 `be5c7dbd`，最终锚 `508512d4`），随收口合入 `dev`。定稿规格由 `docs/run/feed-digest/spec.md` 上浮至此，票面与真机证据随收口清理（git 历史仍可查）。
 
 ## 目标
 
@@ -355,13 +368,13 @@ new XMLParser({
   - 「安全基线」§6 的 fixture 清单全部通过。
 - **A2** 从 `packages/server` 目录跑 `node --import tsx src/feeds/cli.ts --force`，退出码 0，打印每源状态、通道（直连/镜像）与今日条数；随后探针实例 `CATSTUDY_PROBE_MODE=1` 起 server，`/api/feeds/digest` 返回同一批，≥3 源 `ok:true`，每条 `url` 以 `http` 开头，有 HN 记录的条目 `heat.points` 非空、**全部排在任何无热度条目之前**，且热度轨内 `points` 非升序即失败。
 - **A3** 页面真机自证：入口可见；**标题即链接，页面可见文本无「原文」字样、无箭头**（`title` 悬浮提示里的「原文」不算——技术说明按约束 #5 只能放在那里，不能为了这条验收去删它）；技术说明只在 `title` 悬浮提示里（摘要模型名、排序信号来源）；热度轨在前、来源分组在后；`ok:true` 且 `skippedCount>0` 的源显示「N 条缺发布时间已跳过」；`stale:true` 的源显示「最近更新早于 60 天 · 今日无新增」，`stale:false` 且 `itemCount:0` 的源只显示「今日无新增」（两者文案必须不同）；摘要 `failed` / `empty` 的条目分别显示「无摘要」/「源未提供摘要」，**状态条的汇总不得把 `empty` 算进「失败」**（写成「N 条无摘要（X 失败 · Y 源未提供）」）；**状态条「已禁用 N」在 N>0 时显示且等于 `disabledCount`，N=0 时该格不渲染**；源失败有顶部横幅（含源名与原因）与单源重试；**拉取完成后出现页内通知「今日汇总已生成 · N 条」，不弹窗**；存在失败源时顶部常驻「N 个源未能直连，可能需要代理」，不自动重试；**全源失败时显示失败横幅而不是「今天还没生成」空态**；查看历史日期且存在 `pending`/`failed` 条目时显示「补摘要 N 条」（**当天同样显示该按钮**，当天与历史日期共用同一入口）；空态；**附截图路径**；并随机抽 3 条摘要逐句对照源描述（`feed_items.summary` 材料），记录是否有输入之外的事实（人工附证，不作自动反证）。
-- **A4** 断网（或注入全失败 fetch）跑 A2 的同一条 CLI：接口仍 200 且 `status:'ready'`（不是 `missing`），`items:[]`，`sources` 全 `ok:false` 且 `error` 有文本；页面显示「N 个源未能直连，可能需要代理」，不自动重试。**证据形式**：以「向 dev 库注入全失败快照」+ `feeds/digest.test.ts` 的「全源失败仍写 `ready` 行」用例作为等价证据（断言同一组字段），**不把「必须真断网」写成唯一形式**；CLI 断网路径未实跑，已在 `a3-evidence.md` 注明。
+- **A4** 断网（或注入全失败 fetch）跑 A2 的同一条 CLI：接口仍 200 且 `status:'ready'`（不是 `missing`），`items:[]`，`sources` 全 `ok:false` 且 `error` 有文本；页面显示「N 个源未能直连，可能需要代理」，不自动重试。**证据形式**：以「向 dev 库注入全失败快照」+ `feeds/digest.test.ts` 的「全源失败仍写 `ready` 行」用例作为等价证据（断言同一组字段），**不把「必须真断网」写成唯一形式**；CLI 断网路径未实跑（证据形式见本节口径）。
 - **A5** 探针启动日志出现 `feeds scheduler skipped (probe mode)`，且不发起抓取。
 - **A6** 摘要失败隔离：停掉本地 Ollama（或注入摘要失败）后重跑，条目全部入库、`summaryStatus='failed'`、页面显示「无摘要」，`/api/feeds/digest` 仍 `status:'ready'`；恢复后点「补摘要」只补 `failed` 条目，不重写已有 `ready`。**「重新拉取」是另一个动作**（重跑抓取与装配），不在本验收里混用。
 
 ## 阶段划分
 
-- **阶段 1（已落地于提交 `7ffeb6dd`，不合并不推远端）**：shared Zod schema；迁移两张表；源清单 + 配置校验；store；scheduler；路由 + 注册；`FeedsView` + App 入口；`.env.example`；本 spec + `tickets.md`。
+- **阶段 1（已落地于提交 `7ffeb6dd`）**：shared Zod schema；迁移两张表；源清单 + 配置校验；store；scheduler；路由 + 注册；`FeedsView` + App 入口；`.env.example`；本规格。
 - **阶段 2（已实施：`c5452e37`；审查返工：`4028dc49`、`8881312`、`be5c7dbd`）**：`feeds/parse.ts`、`feeds/fetch.ts`（逐源探测 + 镜像 + 解压后 5MB 上限）、`feeds/heat.ts`（HN Algolia 反查 + `normalizeUrlForMatch`）、`feeds/summary.ts`（本地 27b 异步 worker + 按 `digest_date` 补跑 + `queued`/`in-flight` 幂等集合）、`feeds/summary-prompt.ts`（模板常量）、`feeds/digest.ts`（60 天闸门 + `stale` 判定 + 20 条截取 + 排序 + 热度落库 + 全源失败也写 `ready` 行 + `disabled_count` 快照）、`feeds/cli.ts` + `feeds:fetch`、日期列表接口、摘要补跑接口（`POST /api/feeds/digest/:date/summary-retry`）；迁移 `FD-2` 给 `feed_items` 加 `heat_points` / `heat_comments` / `heat_checked_at`（均可空）、`summary_status`（NOT NULL DEFAULT `'pending'`，CHECK 四态）与 `summary_zh`（可空），给 `feed_digests` 加 `disabled_count`（NOT NULL DEFAULT 0）；`store.ts` 的 upsert 只刷新源字段、插入时定向 `pending`/`empty`，摘要 worker 只更新 `summary_zh` / `summary_status`；schema 补 `skippedCount` / `stale` / `disabledCount` / `via` / `summaryStatus` / `heat`，`summary` 改可空并加「ready 非空」refine；页面改热度前置 + 来源分组 + `stale` 源行 + 补摘要按钮 + tooltip；上述模块单测。
 - **阶段 2 完成后**：按 A1–A6 验收，发起审查；合并收口由店长执行，实施者不自行合并、不 push。
 

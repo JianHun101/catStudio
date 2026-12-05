@@ -6,7 +6,7 @@
  * 1. 至少一个源；2. `id` 唯一（去重/状态回填都以它为键）；3. URL 必须是 http(s)。
  *
  * `disabled: true` 是**保留槽位**：不参与抓取、不进入汇总的 `sources[]`。当前用它标记
- * 本机网络实测 403 的 arXiv cs.CV（见 `docs/run/feed-digest/spec.md` 的源可达性记录）——
+ * 本机网络实测 403 的 arXiv cs.CV（见 `docs/plans/feed-digest.md` 的源可达性记录）——
  * 保留配置而不是删掉，是为了换网络/源恢复时只改一个布尔值。
  *
  * 为什么用 `import ... with { type: 'json' }` 而不是 `readFileSync`：server 构建走

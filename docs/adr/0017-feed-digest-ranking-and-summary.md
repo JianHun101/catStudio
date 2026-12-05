@@ -4,9 +4,7 @@ date: 2026-12-05
 status: accepted
 evidence:
   - kind: file
-    ref: docs/run/feed-digest/spec.md
-  - kind: file
-    ref: docs/run/feed-digest/tickets.md
+    ref: docs/plans/feed-digest.md
   - kind: file
     ref: packages/shared/src/schemas.ts
   - kind: file
@@ -102,6 +100,6 @@ evidence:
     约 5–16 分钟（估算，实测校准后回填）。
 - **风险**：HN 覆盖只占约两成条目，其余靠来源分组兜底——这是「防漏」与「热度前置」
   的折中，不做隐藏加权。若将来要更强的个性化排序，需另开 ADR，不在此偷偷加系数。
-- **文档**：`docs/run/feed-digest/spec.md` 为本决定的执行细节；原型
-  `957c00d9/docs/run/proto-feed-digest/b-hot.html`（会话工作区，不在本 worktree、不进 dev）
-  只作沟通用，定稿后删除，不作为实现依据。
+- **文档**：`docs/plans/feed-digest.md` 为本决定的执行细节；原型
+  `docs/run/proto-feed-digest/b-hot.html`（会话工作区）只作沟通用，已随收口删除，
+  不作为实现依据。
