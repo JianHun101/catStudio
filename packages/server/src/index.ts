@@ -32,6 +32,8 @@ import { evalRoutes } from './routes/eval.js'
 import { ironLawRoutes } from './routes/iron-laws.js'
 import { skillRoutes } from './routes/skills.js'
 import { memoryRoutes } from './routes/memory.js'
+import { feedRoutes } from './routes/feeds.js'
+import { startFeedsScheduler } from './feeds/scheduler.js'
 import { createLogger, setLogLevel, type LogLevel } from './logger.js'
 import { isProbeMode } from './probe-mode.js'
 import { runL1Aggregation } from './eval/l1-aggregator.js'
@@ -344,6 +346,7 @@ async function main(): Promise<void> {
   await app.register(ironLawRoutes)
   await app.register(skillRoutes)
   await app.register(memoryRoutes)
+  await app.register(feedRoutes)
 
   // 4. 启动 Fastify → 拿到 HTTP Server → attach Socket.IO
   await app.listen({ port: PORT, host: HOST })
@@ -356,6 +359,11 @@ async function main(): Promise<void> {
   // P4 #1: 接收返回的取消订阅函数——shutdown 时调用，防 replyBus 订阅泄漏
   // （EventEmitter 随进程销毁，但显式解绑防热启动/测试进程内多实例的重复触发）
   const stopOneBotOutbound = startOneBotOutbound()
+
+  // 前沿每日汇总调度器（FD-1）：启动流程完成后 60s 首跑 + 每小时检查一次
+  // 「当天是否已生成」（跨天由此补上；已是 ready 的日期跳过，失败只标注、不自动重试）。
+  // probe 模式 / `FEEDS_ENABLED=0` 的跳过发生在函数内部（各记一行日志），本处不重复判断。
+  const stopFeedsScheduler = startFeedsScheduler()
 
   // W1 L1 聚合定时器：每小时跑一轮八口径聚合 + 滞回告警判定（同步函数，
   // 失败不阻塞主流程——聚合结果不落会话、不广播，告警面由 /api/eval/l1-metrics
@@ -464,6 +472,8 @@ async function main(): Promise<void> {
     clearInterval(replayTimer)
     // 回收站到期清扫定时器（T2 同款防重复定时器）
     clearInterval(trashPurgeTimer)
+    // 前沿汇总调度器（FD-1）：清首跑/周期两个定时器，防热重载进程内重复抓取
+    stopFeedsScheduler()
     io.close()
     await app.close()
     // 清理自己 spawn 的常驻子进程（llama-server / ollama serve / codex-proxy）——

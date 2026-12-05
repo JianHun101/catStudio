@@ -1,0 +1,41 @@
+[
+  {
+    "id": "arxiv-cl",
+    "name": "arXiv cs.CL",
+    "url": "https://export.arxiv.org/rss/cs.CL",
+    "timeoutMs": 20000
+  },
+  {
+    "id": "openai-news",
+    "name": "OpenAI News",
+    "url": "https://openai.com/news/rss.xml",
+    "timeoutMs": 20000
+  },
+  {
+    "id": "deepmind-blog",
+    "name": "Google DeepMind Blog",
+    "url": "https://deepmind.google/blog/rss.xml",
+    "timeoutMs": 20000
+  },
+  {
+    "id": "qbitai",
+    "name": "量子位",
+    "url": "https://www.qbitai.com/feed"
+  },
+  {
+    "id": "mit-tr-ai",
+    "name": "MIT Technology Review · AI",
+    "url": "https://www.technologyreview.com/topic/artificial-intelligence/feed"
+  },
+  {
+    "id": "the-verge-ai",
+    "name": "The Verge · AI",
+    "url": "https://www.theverge.com/rss/ai-artificial-intelligence/index.xml"
+  },
+  {
+    "id": "arxiv-cv",
+    "name": "arXiv cs.CV",
+    "url": "https://export.arxiv.org/rss/cs.CV",
+    "disabled": true
+  }
+]

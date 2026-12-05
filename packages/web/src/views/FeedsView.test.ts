@@ -1,0 +1,373 @@
+// @vitest-environment jsdom
+// 挂载测试需要 DOM（mount + trigger），文件级环境注释与 EvaluationView.test.ts 同款。
+import { describe, it, expect, beforeEach, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import type { FeedDigest } from '@cat-study/shared'
+import source from './FeedsView.vue?raw'
+import FeedsView from './FeedsView.vue'
+import { api } from '@/composables/useApi'
+
+vi.mock('@/composables/useApi', () => ({
+  api: {
+    getFeedDigest: vi.fn(),
+    getFeedDigests: vi.fn(),
+    retryFeedSummaries: vi.fn(),
+    refreshFeedDigest: vi.fn(),
+  },
+}))
+
+const getFeedDigest = vi.mocked(api.getFeedDigest)
+const getFeedDigests = vi.mocked(api.getFeedDigests)
+const retryFeedSummaries = vi.mocked(api.retryFeedSummaries)
+
+const readyDigest: FeedDigest = {
+  date: '2026-12-05',
+  status: 'ready',
+  generatedAt: '2026-12-05T02:00:00.000Z',
+  disabledCount: 1,
+  sources: [
+    {
+      id: 'arxiv-cl',
+      name: 'arXiv cs.CL',
+      ok: true,
+      itemCount: 2,
+      skippedCount: 3,
+      stale: false,
+      via: 'direct',
+      error: null,
+    },
+    {
+      id: 'qbitai',
+      name: '量子位',
+      ok: true,
+      itemCount: 0,
+      skippedCount: 0,
+      stale: true,
+      via: 'mirror',
+      error: null,
+    },
+    {
+      id: 'mit-tr-ai',
+      name: 'MIT TR',
+      ok: false,
+      itemCount: 0,
+      skippedCount: 0,
+      stale: false,
+      via: null,
+      error: 'HTTP 500',
+    },
+    {
+      id: 'the-verge-ai',
+      name: 'The Verge',
+      ok: true,
+      itemCount: 0,
+      skippedCount: 0,
+      stale: false,
+      via: 'direct',
+      error: null,
+    },
+  ],
+  items: [
+    {
+      id: 1,
+      sourceId: 'arxiv-cl',
+      sourceName: 'arXiv cs.CL',
+      title: 'Hot paper',
+      url: 'https://arxiv.org/abs/1',
+      summary: '热度条目的中文摘要。',
+      summaryStatus: 'ready',
+      publishedAt: '2026-12-04T00:00:00.000Z',
+      heat: { points: 1580, comments: 1056 },
+    },
+    {
+      id: 2,
+      sourceId: 'arxiv-cl',
+      sourceName: 'arXiv cs.CL',
+      title: 'Failed summary paper',
+      url: 'https://arxiv.org/abs/2',
+      summary: null,
+      summaryStatus: 'failed',
+      publishedAt: '2026-12-03T00:00:00.000Z',
+      heat: { points: 50, comments: 2 },
+    },
+    {
+      id: 3,
+      sourceId: 'qbitai',
+      sourceName: '量子位',
+      title: 'No material',
+      url: 'https://qbitai.com/1',
+      summary: null,
+      summaryStatus: 'empty',
+      publishedAt: '2026-12-02T00:00:00.000Z',
+      heat: null,
+    },
+    {
+      id: 4,
+      sourceId: 'qbitai',
+      sourceName: '量子位',
+      title: 'Pending summary',
+      url: 'https://qbitai.com/2',
+      summary: null,
+      summaryStatus: 'pending',
+      publishedAt: '2026-12-01T00:00:00.000Z',
+      heat: null,
+    },
+  ],
+}
+
+describe('FeedsView 静态结构（?raw）', () => {
+  it('标题与产品约束文案：前沿 / 标题即原链接 / 技术细节只进 title', () => {
+    expect(source).toContain('class="feeds-view" aria-label="前沿"')
+    expect(source).toContain('<h2>前沿</h2>')
+    expect(source).toContain('标题即原链接')
+    expect(source).toContain('qwen3.8:27b')
+    // 禁止在页面里另写一套时间解析（唯一入口是 utils/time.ts）
+    expect(source).toContain('fmtUtcShort')
+  })
+
+  it('条目链接新标签打开且隔离 opener；不用 v-html', () => {
+    expect(source).toContain('target="_blank"')
+    expect(source).toContain('rel="noopener noreferrer"')
+    expect(source).not.toContain('v-html')
+  })
+
+  it('missing 不是错误态：空态文案与错误态分开', () => {
+    expect(source).toContain(`digest.status === 'missing'`)
+    expect(source).toContain('汇总还没生成')
+    expect(source).toContain('加载失败')
+  })
+})
+
+describe('FeedsView 挂载', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    getFeedDigests.mockResolvedValue({ dates: [], today: '2026-12-05' })
+  })
+
+  it('初始加载态', () => {
+    getFeedDigest.mockReturnValue(new Promise(() => {}))
+    const wrapper = mount(FeedsView)
+    expect(wrapper.text()).toContain('正在加载汇总')
+  })
+
+  it('今日未生成 → 空态（不是「加载失败」）', async () => {
+    getFeedDigest.mockResolvedValue({
+      date: '2026-12-05',
+      status: 'missing',
+      generatedAt: null,
+      disabledCount: 1,
+      sources: [],
+      items: [],
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('今日汇总还没生成')
+    expect(wrapper.text()).not.toContain('加载失败')
+    expect(wrapper.findAll('.feed-item')).toHaveLength(0)
+    expect(wrapper.text()).toContain('已禁用 1')
+  })
+
+  it('正常态：标题即链接、可见文本无「原文」；热度轨在前、来源分组在后', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('原文')
+    const heat = wrapper.get('.feeds-heat')
+    const group = wrapper.get('.feeds-group')
+    // 热度区在来源分组之前（DOM 顺序）
+    expect(heat.element.compareDocumentPosition(group.element)).toBe(
+      Node.DOCUMENT_POSITION_FOLLOWING
+    )
+
+    const link = wrapper.get('.feeds-heat a.feed-item-title')
+    expect(link.text()).toBe('Hot paper')
+    expect(link.attributes('href')).toBe('https://arxiv.org/abs/1')
+    expect(link.attributes('target')).toBe('_blank')
+    expect(link.attributes('rel')).toBe('noopener noreferrer')
+    expect(wrapper.text()).toContain('热度条目的中文摘要。')
+    expect(wrapper.text()).toContain('1580 points')
+    // 页头「最近更新」：A3 ready 截图被固定评估横幅遮住，这行由单测兜住
+    expect(wrapper.get('.feeds-generated').text()).toContain('最近更新')
+  })
+
+  it('摘要四态：ready / failed 显示无摘要 / empty 显示源未提供 / pending 显示生成中；empty 不算失败', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const text = wrapper.text()
+    expect(text).toContain('热度条目的中文摘要。')
+    expect(text).toContain('无摘要')
+    expect(text).toContain('源未提供摘要')
+    expect(text).toContain('摘要生成中…')
+    // 3 条无摘要（1 失败 · 1 源未提供 · 1 生成中）
+    expect(text).toContain('3 条无摘要（1 失败 · 1 源未提供 · 1 生成中）')
+  })
+
+  it('失败源横幅含名字与原因；跳过条数、stale 两档文案都在页面有出口', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const banner = wrapper.get('.feeds-banner').text()
+    expect(banner).toContain('1 个源抓取失败')
+    expect(banner).toContain('MIT TR')
+    expect(banner).toContain('HTTP 500')
+    expect(wrapper.get('.feeds-statusbar').text()).toContain('1 个源未能直连，可能需要代理')
+
+    const text = wrapper.text()
+    expect(text).toContain('3 条缺发布时间已跳过')
+    expect(text).toContain('最近更新早于 60 天 · 今日无新增')
+    // stale:false 且 itemCount:0 只显示「今日无新增」
+    expect(wrapper.get('.feeds-sources').text()).toContain('今日无新增')
+    expect(wrapper.get('.feeds-sources').text()).not.toContain('The Verge最近更新早于 60 天')
+    // 已禁用 N 读顶层 disabledCount
+    expect(text).toContain('已禁用 1')
+  })
+
+  it('「补摘要 N 条」按钮：N = failed + pending，点击投递到同一日期补跑接口', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    retryFeedSummaries.mockResolvedValue({ date: '2026-12-05', queued: 2 })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const button = wrapper.findAll('button').find((b) => b.text().includes('补摘要 2 条'))
+    expect(button).toBeDefined()
+    await button!.trigger('click')
+    await flushPromises()
+
+    expect(retryFeedSummaries).toHaveBeenCalledWith('2026-12-05')
+    expect(wrapper.text()).toContain('已入队 2 条摘要')
+  })
+
+  it('已生成但零条目且非全失败 → 空态；全源失败 → 失败态而不是「还没生成」', async () => {
+    getFeedDigest.mockResolvedValue({ ...readyDigest, items: [] })
+    let wrapper = mount(FeedsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('今日汇总已生成，但没有任何新条目')
+    wrapper.unmount()
+
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      items: [],
+      sources: readyDigest.sources.map((s) => ({
+        ...s,
+        ok: false,
+        itemCount: 0,
+        via: null,
+        error: 'network down',
+      })),
+    })
+    wrapper = mount(FeedsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('所有源都失败了')
+    expect(wrapper.text()).not.toContain('今日汇总还没生成')
+  })
+
+  it('请求失败 → 错误态 + 重试按钮；重试成功后渲染列表', async () => {
+    getFeedDigest.mockRejectedValueOnce(new Error('网络断了'))
+    getFeedDigest.mockResolvedValueOnce(readyDigest)
+
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+    expect(wrapper.text()).toContain('加载失败：网络断了')
+
+    await wrapper.get('.feeds-retry').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).not.toContain('加载失败')
+    expect(wrapper.find('.feeds-heat a.feed-item-title').exists()).toBe(true)
+    expect(getFeedDigest).toHaveBeenCalledTimes(2)
+  })
+
+  it('单源重试成功 → 出现完成通知，不误报「重拉仍未完成」（P2-1）', async () => {
+    vi.useFakeTimers()
+    try {
+      getFeedDigest.mockResolvedValueOnce(readyDigest)
+      getFeedDigest.mockResolvedValue({
+        ...readyDigest,
+        generatedAt: '2026-12-05T03:00:00.000Z',
+        sources: readyDigest.sources.map((s) =>
+          s.id === 'mit-tr-ai' ? { ...s, ok: true, via: 'direct' as const, error: null } : s
+        ),
+      })
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+
+      const retry = wrapper.findAll('button').find((b) => b.text().includes('重试此源'))
+      expect(retry).toBeDefined()
+      await retry!.trigger('click')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('MIT TR 重试完成')
+      expect(wrapper.text()).not.toContain('重拉仍未完成')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('历史日期只读：隐藏「重新拉取」与「重试此源」，显示只读提示（P2-2）', async () => {
+    getFeedDigest.mockResolvedValue({ ...readyDigest, date: '2026-12-04' })
+    getFeedDigests.mockResolvedValue({
+      dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+      today: '2026-12-05',
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const select = wrapper.get('.feeds-date-select')
+    await select.setValue('2026-12-04')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('历史日期只读 · 可补摘要')
+    const labels = wrapper.findAll('button').map((b) => b.text())
+    expect(labels).not.toContain('重新拉取')
+    expect(labels).not.toContain('重试此源')
+  })
+
+  it('「今天」以 server 下发的日期为准，不跟浏览器时区走（P3-4）', async () => {
+    // 浏览器在 12-05，server 的今天是 12-04：选 12-04 必须是可重拉，不是只读
+    vi.useFakeTimers()
+    try {
+      vi.setSystemTime(new Date(2026, 11, 5, 12, 0, 0))
+      getFeedDigest.mockResolvedValue({ ...readyDigest, date: '2026-12-04' })
+      getFeedDigests.mockResolvedValue({
+        dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+        today: '2026-12-04',
+      })
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+
+      await wrapper.get('.feeds-date-select').setValue('2026-12-04')
+      await flushPromises()
+
+      expect(wrapper.text()).not.toContain('历史日期只读')
+      expect(wrapper.findAll('button').map((b) => b.text())).toContain('重新拉取')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('日期导航：切换日期后按该日期重新拉取', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    getFeedDigests.mockResolvedValue({
+      dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+      today: '2026-12-05',
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const select = wrapper.get('.feeds-date-select')
+    await select.setValue('2026-12-04')
+    await flushPromises()
+
+    expect(getFeedDigest).toHaveBeenLastCalledWith('2026-12-04')
+  })
+})
