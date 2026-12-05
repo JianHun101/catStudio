@@ -142,7 +142,7 @@ status: active
   失败源**顶部横幅**（源名 + 原因）与单源重试；拉取完成页内通知、不弹窗；全源失败显示失败
   横幅而非「今天还没生成」空态；代理提示；日期列表导航；摘要「无摘要 / 源未提供摘要」态；
   「补摘要 N 条」按钮；摘要汇总不把 `empty` 算进失败。
-- 对应 `*.test.ts`：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求、单源
+- 对应 `*.test.ts`：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求（非 `--force` 路径）、单源
   500 隔离、同 guid 去重；**60 天两处适用面**（收录闸门先过滤后取 20；视图窗口 `?date=`
   查 100 天前仍 ready）；**`stale` 的 0 可区分**（该源本次 feed 至少返回 1 条且全早于窗口 →
   `stale:true`；窗口内 5 条全已收录 → `stale:false`；feed 合法返回 0 条 → `stale:false`；
@@ -152,9 +152,9 @@ status: active
   **排序契约**（热度轨含第 11 名之后仍按 points 降序、不退来源组）；**HN 反查**（归一化 /
   全等过滤 / 多命中 max / 超时不写 checked）；**摘要输入边界**（请求体快照、模板快照、
   空材料零请求、老数据 `pending` + 空材料 → worker 置 `empty` 零调用、`[材料不足]` 哨兵、
-  空串输出 → `failed`）；**摘要持久化**（pending 行
+  空串输出 → `failed`）；**摘要持久化**（pending 条目映射后
   `summary:null` 通过 Zod、ready 但 `summary:null` 被拒、重抓后 `summary_zh`/`summary_status` 不变、补跑请求体
-  `sourceDescription` 等于落库 `summary` 材料、`ready`/`empty` 不入队、连点第二次
+  `sourceDescription` 等于落库 `summary` 材料、`ready`/`empty` 不入队、首轮仍在 queued/in-flight 时连点第二次
   `queued:0` 且模型调用不增）；**摘要异步失败隔离**；**历史日期摘要补跑**（只补
   `pending`/`failed`、零 feed 请求、`ready` 不重跑、非法日期 400、无汇总 404）；
   **全源失败**（仍写 `ready` 行、`items:[]`、`sources` 全 `ok:false`）；**并逐条覆盖

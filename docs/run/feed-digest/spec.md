@@ -43,7 +43,7 @@ GET /api/feeds/digest?date=2026-12-05        // 省略=今天；格式非法 →
   "date": "2026-12-05",
   "status": "ready",                          // ready | missing（未生成=missing，不返回 404；全源失败也是 ready，见下）
   "generatedAt": "2026-12-05T02:00:00.000Z",
-  "disabledCount": 1,                         // 配置里 disabled 的源数；不进 sources[]（见「决策留痕」）
+  "disabledCount": 1,                         // disabled 源数，不进 sources[]；ready=当日快照，missing=当前配置
   "sources": [{ "id": "arxiv-cl", "name": "arXiv cs.CL", "ok": true, "itemCount": 12,
                 "skippedCount": 0, "stale": false, "via": "direct", "error": null }],
   "items": [{ "id": 1, "sourceId": "arxiv-cl", "sourceName": "arXiv cs.CL",
@@ -146,7 +146,7 @@ POST /api/feeds/digest/:date/summary-retry    // 只补该日 pending / failed �
 ## 摘要契约
 
 - **模型**：默认 `qwen3.8:27b`（本机 Ollama），由 `FEED_SUMMARY_MODEL` 覆盖；不使用云端作为默认。
-- **输入边界**：仅「条目标题 + 本次抓到的源描述（去 HTML 标签、解码实体，**截 400 字**）+ 来源名」。**禁止检索旧知识库、禁止补充原文没有的事实**。提示词明写「只依据给定材料；材料不足就输出 `[材料不足]`，不要推测」。
+- **输入边界**：仅「条目标题 + 本次抓到的源描述（去 HTML 标签、解码实体，**截 400 字**）+ 来源名」。请求体里的 `sourceDescription` **取 `feed_items.summary` 列的材料**（清洗、截断后），**不是** API 的 `items[].summary`（那是 `summary_zh` 产物）——两处同名不同义，实现按列名取，不按 API 字段取。**禁止检索旧知识库、禁止补充原文没有的事实**。提示词明写「只依据给定材料；材料不足就输出 `[材料不足]`，不要推测」。
 - **输出**：中文，≤120 字；同时保留原文语言标题。输出以 `[材料不足]` 开头时按「材料不足」处理（`summaryStatus='empty'`，`summary=null`），不把哨兵写进页面；模型返回空串 / 纯空白 → `failed`，**不许写空串 `ready`**（那是 `ready` 非空契约的反例）。
 - **异步**：条目先落库（材料存 `feed_items.summary`；清洗后 <20 字直接 `summary_status='empty'`，否则 `'pending'`），摘要 worker 独立补写：结果存 `summary_zh`、状态置 `ready` / `failed`；**摘要失败不影响 `status:'ready'` 的汇总**，页面显示「无摘要」。列语义与 upsert 禁改项见「接口契约 · 摘要持久化」。
 - **失败与重试**：单条失败不拖垮整批；失败条目页面标注，用户可手动重拉（重跑只补 `pending` / `failed`，不重复已有 `ready`；worker 的 `queued` / `in-flight` 集合保证连点不重复调用模型）。
@@ -173,7 +173,7 @@ POST /api/feeds/digest/:date/summary-retry    // 只补该日 pending / failed �
 **60 天有两处适用面，别混——一处是「看多远」，一处是「收不收旧闻」。**
 
 1. **视图窗口（按 `digest_date`）**：日期列表默认只列最近 60 个有汇总的日期（`days` 默认 60，可传 1–365）；`?date=` 可查任意已生成日期。**已入库数据永不删除、不因超出窗口被过滤**——用户质疑「保留期限的必要程度」时，结论是空间不是约束、删早了不可逆。
-2. **收录闸门（按 `publishedAt`）**：每源把「落在汇总日前 60 天内」的条目作为候选，按 `publishedAt` 降序取最新 20 条入库。窗口外条目不进入当日汇总、不摘要、不入库。**这针对的是「从未收录过的过期候选」，不是「删已收录数据」**；已入库条目在任何情况下都不删除、不改写。若该源本次 feed 至少返回 1 条、且全部早于窗口（窗口内无候选），该源当日记 0 条并置 `sources[].stale = true`（页面渲染「最近更新早于 60 天 · 今日无新增」），不算失败、`error` 仍为 `null`；窗口内有候选但全部已收录时 `stale:false`（页面只渲染「今日无新增」）；feed 合法返回 0 条时 `stale:false`（不谎称「最近更新早于 60 天」）。
+2. **收录闸门（按 `publishedAt`）**：每源把「落在汇总日前 60 天内」的条目作为候选，按 `publishedAt` 降序取最新 20 条入库。窗口外条目不进入当日汇总、不摘要、不入库。**这针对的是「从未收录过的过期候选」，不是「删已收录数据」**；已入库条目**不因窗口过期而删除或改写**，重抓仍按 `FD-2` 只刷新源字段（`title` / `url` 等），不碰 `summary_zh` / `summary_status` / `digest_date`。若该源本次 feed 至少返回 1 条、且全部早于窗口（窗口内无候选），该源当日记 0 条并置 `sources[].stale = true`（页面渲染「最近更新早于 60 天 · 今日无新增」），不算失败、`error` 仍为 `null`；窗口内有候选但全部已收录时 `stale:false`（页面只渲染「今日无新增」）；feed 合法返回 0 条时 `stale:false`（不谎称「最近更新早于 60 天」）。
 
 **顺序固定**：先按 60 天过滤（`publishedAt`）→ 再按 `publishedAt` 降序 → 取 20 → 写入（`digest_date` = 汇总日）。**不是「先取 20 再过滤」**——那会把窗口内条目截掉，也可能把源的历史归档一天天倒出来。
 
@@ -327,7 +327,7 @@ new XMLParser({
 ## 验收（A1–A6）
 
 - **A1** worktree 内测试全绿，命令：仓库根 `node node_modules/vitest/vitest.mjs run`（全量）或 `packages/server` 目录下 `node node_modules/vitest/vitest.mjs run`（只跑 server）。**不写 `pnpm test:server`**——worktree 里它的 `pnpm --filter` 入口会被 `node_modules` junction 拒。新增测试覆盖：
-  - **抓取 / 解析**：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求、单源 500 隔离、同 guid 去重。
+  - **抓取 / 解析**：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求（**非 `--force` 路径**）、单源 500 隔离、同 guid 去重。
   - **60 天两处适用面**：收录闸门（窗口外候选不入库；源 30 条窗口内 + 5 条窗口外 → 入库 20 条且全部窗口内；顺序为「先过滤、后倒序、再取 20」）；视图窗口（`days=60` 只列最近 60 个日期；`?date=` 查 100 天前已生成日期仍 `ready`，不因超窗被过滤）。
   - **`stale` 的 0 可区分**：窗口内 0 条 + 窗口外 N 条（N≥1）→ `stale:true`、`itemCount:0`、`ok:true`、`error:null`；窗口内 5 条全部已收录 → `stale:false`、`itemCount:0`、`ok:true`；feed 合法返回 0 条 → `stale:false`。digest 层三条单测断言字段值；`FeedsView` 组件测试断言两种渲染文案不同（「最近更新早于 60 天 · 今日无新增」vs「今日无新增」）。
   - **`disabledCount`**：配置含 1 个 `disabled` 源时顶层 `disabledCount:1`，且该源不出现在 `sources[]` 里；0 个时为 0。**按日快照**：生成时快照 `1`，随后把配置改成 `0` 再查历史日期，仍返回 `1`；`missing` 日期返回当前配置值。
@@ -335,13 +335,13 @@ new XMLParser({
   - **排序契约**：热度轨全部按 points 降序（**含第 11 名之后**，不许退到来源分组）；无热度条目全部在热度轨之后、按源配置顺序分组；无新鲜度 / 权重因子。
   - **HN 反查**：URL 归一化（追踪参数 / 尾斜杠 / fragment / `www.` / http↔https）；模糊命中 13 条不同 URL 时只取全等那条；多命中取 max points；无全等命中 → `heat:null`；超时 → `heat:null` 且不写 `heat_checked_at`。
   - **摘要输入边界**：请求体快照只含 `title` / `sourceDescription` / `sourceName` / `promptVersion`；提示词模板快照含「只依据给定材料」与 `[材料不足]`；空材料 → 零模型调用、`summaryStatus='empty'`；模型输出 `[材料不足]` → `empty`。
-  - **摘要持久化（`FD-2` 方案 B）**：`pending` 行可插入且 `FeedItemSchema` 通过（`summary:null`）；`ready` 但 `summary:null` 被 Zod 拒绝；模型返回空串 / 纯空白 → `failed`（不是 `ready`）；重抓同一 guid 后 `summary_zh` / `summary_status` 不变；`summary-retry` 选 `pending`/`failed` 时，**请求体的 `sourceDescription` 等于该行落库的 `summary` 材料（截断后）**——只断言「零 feed 请求」不够，一个只用标题拼提示词的实现也能做到零 feed 请求；`ready` / `empty` 不入队；连点两次第二次 `queued:0`、模型调用次数不增。
-  - **摘要异步**：模型超时 / 报错时条目仍入库、`summaryStatus='failed'`、汇总仍 `ready`；重拉只补 `pending` / `failed`。
+  - **摘要持久化（`FD-2` 方案 B）**：`pending` 条目经映射后 `FeedItemSchema` 通过（`summary:null`）；`ready` 但 `summary:null` 被 Zod 拒绝；模型返回空串 / 纯空白 → `failed`（不是 `ready`）；重抓同一 guid 后 `summary_zh` / `summary_status` 不变；`summary-retry` 选 `pending`/`failed` 时，**请求体的 `sourceDescription` 等于该行落库的 `summary` 材料（截断后）**——只断言「零 feed 请求」不够，一个只用标题拼提示词的实现也能做到零 feed 请求；`ready` / `empty` 不入队；连点两次（**首轮仍处于 `queued`/`in-flight` 时**）第二次 `queued:0`、模型调用次数不增。
+  - **摘要异步**：模型超时 / 报错时条目仍入库、`summaryStatus='failed'`、汇总仍 `ready`；**「补摘要」只补 `pending` / `failed`；「重新拉取」不重写已生成摘要**（`ready` 保持原值）。
   - **历史日期摘要补跑**：对 3 天前的日期调 `POST /api/feeds/digest/:date/summary-retry`，只对 `pending`/`failed` 入队，`ready` 条目不重跑、不重抓 feed（断言零 feed 请求）；非法日期 400、无汇总日期 404。
   - **全源失败**：所有源 `ok:false` 时仍写 `feed_digests` 行，`GET /api/feeds/digest` 返回 `status:'ready'`、`items:[]`、`sources` 全 `ok:false`、`generatedAt` 非空；`missing` 只在没有该行时出现。
   - 「安全基线」§6 的 fixture 清单全部通过。
 - **A2** 从 `packages/server` 目录跑 `node --import tsx src/feeds/cli.ts --force`，退出码 0，打印每源状态、通道（直连/镜像）与今日条数；随后探针实例 `CATSTUDY_PROBE_MODE=1` 起 server，`/api/feeds/digest` 返回同一批，≥3 源 `ok:true`，每条 `url` 以 `http` 开头，有 HN 记录的条目 `heat.points` 非空、**全部排在任何无热度条目之前**，且热度轨内 `points` 非升序即失败。
-- **A3** 页面真机自证：入口可见；**标题即链接，页面可见文本无「原文」字样、无箭头**（`title` 悬浮提示里的「原文」不算——技术说明按约束 #5 只能放在那里，不能为了这条验收去删它）；技术说明只在 `title` 悬浮提示里（摘要模型名、排序信号来源）；热度轨在前、来源分组在后；`ok:true` 且 `skippedCount>0` 的源显示「N 条缺发布时间已跳过」；`stale:true` 的源显示「最近更新早于 60 天 · 今日无新增」，`stale:false` 且 `itemCount:0` 的源只显示「今日无新增」（两者文案必须不同）；摘要 `failed` / `empty` 的条目分别显示「无摘要」/「源未提供摘要」，**状态条的汇总不得把 `empty` 算进「失败」**（写成「N 条无摘要（X 失败 · Y 源未提供）」）；**状态条「已禁用 N」在 N>0 时显示且等于 `disabledCount`，N=0 时该格不渲染**；源失败有顶部横幅（含源名与原因）与单源重试；**拉取完成后出现页内通知「今日汇总已生成 · N 条」，不弹窗**；存在失败源时顶部常驻「N 个源未能直连，可能需要代理」，不自动重试；**全源失败时显示失败横幅而不是「今天还没生成」空态**；查看历史日期且存在 `pending`/`failed` 条目时显示「补摘要 N 条」；空态；**附截图路径**；并随机抽 3 条摘要逐句对照源描述（`feed_items.summary` 材料），记录是否有输入之外的事实（人工附证，不作自动反证）。
+- **A3** 页面真机自证：入口可见；**标题即链接，页面可见文本无「原文」字样、无箭头**（`title` 悬浮提示里的「原文」不算——技术说明按约束 #5 只能放在那里，不能为了这条验收去删它）；技术说明只在 `title` 悬浮提示里（摘要模型名、排序信号来源）；热度轨在前、来源分组在后；`ok:true` 且 `skippedCount>0` 的源显示「N 条缺发布时间已跳过」；`stale:true` 的源显示「最近更新早于 60 天 · 今日无新增」，`stale:false` 且 `itemCount:0` 的源只显示「今日无新增」（两者文案必须不同）；摘要 `failed` / `empty` 的条目分别显示「无摘要」/「源未提供摘要」，**状态条的汇总不得把 `empty` 算进「失败」**（写成「N 条无摘要（X 失败 · Y 源未提供）」）；**状态条「已禁用 N」在 N>0 时显示且等于 `disabledCount`，N=0 时该格不渲染**；源失败有顶部横幅（含源名与原因）与单源重试；**拉取完成后出现页内通知「今日汇总已生成 · N 条」，不弹窗**；存在失败源时顶部常驻「N 个源未能直连，可能需要代理」，不自动重试；**全源失败时显示失败横幅而不是「今天还没生成」空态**；查看历史日期且存在 `pending`/`failed` 条目时显示「补摘要 N 条」（**当天同样显示该按钮**，当天与历史日期共用同一入口）；空态；**附截图路径**；并随机抽 3 条摘要逐句对照源描述（`feed_items.summary` 材料），记录是否有输入之外的事实（人工附证，不作自动反证）。
 - **A4** 断网（或注入全失败 fetch）跑 A2 的同一条 CLI：接口仍 200 且 `status:'ready'`（不是 `missing`），`items:[]`，`sources` 全 `ok:false` 且 `error` 有文本；页面显示「N 个源未能直连，可能需要代理」，不自动重试。
 - **A5** 探针启动日志出现 `feeds scheduler skipped (probe mode)`，且不发起抓取。
 - **A6** 摘要失败隔离：停掉本地 Ollama（或注入摘要失败）后重跑，条目全部入库、`summaryStatus='failed'`、页面显示「无摘要」，`/api/feeds/digest` 仍 `status:'ready'`；恢复后点「补摘要」只补 `failed` 条目，不重写已有 `ready`。**「重新拉取」是另一个动作**（重跑抓取与装配），不在本验收里混用。
