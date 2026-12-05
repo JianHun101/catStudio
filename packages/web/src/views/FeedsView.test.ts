@@ -133,7 +133,7 @@ describe('FeedsView 静态结构（?raw）', () => {
 
   it('missing 不是错误态：空态文案与错误态分开', () => {
     expect(source).toContain(`digest.status === 'missing'`)
-    expect(source).toContain('今日汇总还没生成')
+    expect(source).toContain('汇总还没生成')
     expect(source).toContain('加载失败')
   })
 })
@@ -278,6 +278,54 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.text()).not.toContain('加载失败')
     expect(wrapper.find('.feeds-heat a.feed-item-title').exists()).toBe(true)
     expect(getFeedDigest).toHaveBeenCalledTimes(2)
+  })
+
+  it('单源重试成功 → 出现完成通知，不误报「重拉仍未完成」（P2-1）', async () => {
+    vi.useFakeTimers()
+    try {
+      getFeedDigest.mockResolvedValueOnce(readyDigest)
+      getFeedDigest.mockResolvedValue({
+        ...readyDigest,
+        generatedAt: '2026-12-05T03:00:00.000Z',
+        sources: readyDigest.sources.map((s) =>
+          s.id === 'mit-tr-ai' ? { ...s, ok: true, via: 'direct' as const, error: null } : s
+        ),
+      })
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+
+      const retry = wrapper.findAll('button').find((b) => b.text().includes('重试此源'))
+      expect(retry).toBeDefined()
+      await retry!.trigger('click')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('MIT TR 重试完成')
+      expect(wrapper.text()).not.toContain('重拉仍未完成')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('历史日期只读：隐藏「重新拉取」与「重试此源」，显示只读提示（P2-2）', async () => {
+    getFeedDigest.mockResolvedValue({ ...readyDigest, date: '2026-12-04' })
+    getFeedDigests.mockResolvedValue({
+      dates: [{ date: '2026-12-04', itemCount: 5, generatedAt: '2026-12-04T02:00:00.000Z' }],
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const select = wrapper.get('.feeds-date-select')
+    await select.setValue('2026-12-04')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('历史日期只读 · 可补摘要')
+    const labels = wrapper.findAll('button').map((b) => b.text())
+    expect(labels).not.toContain('重新拉取')
+    expect(labels).not.toContain('重试此源')
   })
 
   it('日期导航：切换日期后按该日期重新拉取', async () => {

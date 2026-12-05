@@ -119,7 +119,7 @@ POST /api/feeds/digest/:date/summary-retry    // 只补该日 pending / failed �
 
 ## 排序契约
 
-**热度信号只取 Hacker News points。** 判据：只有 HN points 度量的是「这条内容本身被讨论的程度」；GitHub stars 是仓库累计人气、HF likes 是模型人气，都不能代表某条发布/文章的热度，故仅作展示，不参与排序。
+**热度信号只取 Hacker News points。** 判据：只有 HN points 度量的是「这条内容本身被讨论的程度」；GitHub stars 是仓库累计人气、HF likes 是模型人气，都不能代表某条发布/文章的热度，故**一期不采集、不展示（HN-only）**；要加 stars / likes 展示面，需另开票补 GitHub / HF 两个外部信号（新增失败面与缓存），不塞进本期。
 
 ### HN 反查（Algolia）契约
 
@@ -349,7 +349,7 @@ new XMLParser({
 ## 阶段划分
 
 - **阶段 1（已落地于提交 `7ffeb6dd`，不合并不推远端）**：shared Zod schema；迁移两张表；源清单 + 配置校验；store；scheduler；路由 + 注册；`FeedsView` + App 入口；`.env.example`；本 spec + `tickets.md`。
-- **阶段 2（依赖已批；本版复核通过后启动）**：`feeds/parse.ts`、`feeds/fetch.ts`（逐源探测 + 镜像 + 解压后 5MB 上限）、`feeds/heat.ts`（HN Algolia 反查 + `normalizeUrlForMatch`）、`feeds/summary.ts`（本地 27b 异步 worker + 按 `digest_date` 补跑 + `queued`/`in-flight` 幂等集合）、`feeds/summary-prompt.ts`（模板常量）、`feeds/digest.ts`（60 天闸门 + `stale` 判定 + 20 条截取 + 排序 + 热度落库 + 全源失败也写 `ready` 行 + `disabled_count` 快照）、`feeds/cli.ts` + `feeds:fetch`、日期列表接口、摘要补跑接口（`POST /api/feeds/digest/:date/summary-retry`）；迁移 `FD-2` 给 `feed_items` 加 `heat_points` / `heat_comments` / `heat_checked_at`（均可空）、`summary_status`（NOT NULL DEFAULT `'pending'`，CHECK 四态）与 `summary_zh`（可空），给 `feed_digests` 加 `disabled_count`（NOT NULL DEFAULT 0）；`store.ts` 的 upsert 只刷新源字段、插入时定向 `pending`/`empty`，摘要 worker 只更新 `summary_zh` / `summary_status`；schema 补 `skippedCount` / `stale` / `disabledCount` / `via` / `summaryStatus` / `heat`，`summary` 改可空并加「ready 非空」refine；页面改热度前置 + 来源分组 + `stale` 源行 + 补摘要按钮 + tooltip；上述模块单测。
+- **阶段 2（已实施：提交 `c5452e37`，返工见当前提交）**：`feeds/parse.ts`、`feeds/fetch.ts`（逐源探测 + 镜像 + 解压后 5MB 上限）、`feeds/heat.ts`（HN Algolia 反查 + `normalizeUrlForMatch`）、`feeds/summary.ts`（本地 27b 异步 worker + 按 `digest_date` 补跑 + `queued`/`in-flight` 幂等集合）、`feeds/summary-prompt.ts`（模板常量）、`feeds/digest.ts`（60 天闸门 + `stale` 判定 + 20 条截取 + 排序 + 热度落库 + 全源失败也写 `ready` 行 + `disabled_count` 快照）、`feeds/cli.ts` + `feeds:fetch`、日期列表接口、摘要补跑接口（`POST /api/feeds/digest/:date/summary-retry`）；迁移 `FD-2` 给 `feed_items` 加 `heat_points` / `heat_comments` / `heat_checked_at`（均可空）、`summary_status`（NOT NULL DEFAULT `'pending'`，CHECK 四态）与 `summary_zh`（可空），给 `feed_digests` 加 `disabled_count`（NOT NULL DEFAULT 0）；`store.ts` 的 upsert 只刷新源字段、插入时定向 `pending`/`empty`，摘要 worker 只更新 `summary_zh` / `summary_status`；schema 补 `skippedCount` / `stale` / `disabledCount` / `via` / `summaryStatus` / `heat`，`summary` 改可空并加「ready 非空」refine；页面改热度前置 + 来源分组 + `stale` 源行 + 补摘要按钮 + tooltip；上述模块单测。
 - **阶段 2 完成后**：按 A1–A6 验收，发起审查；合并收口由店长执行，实施者不自行合并、不 push。
 
 **阶段 1 的已知未完成项**：`scheduler.ts` 的默认 runner 显式抛错，不是静默空转；错误文案里的「待 fast-xml-parser 依赖审批」已过时（依赖已批），阶段 2 接线时同批改文案，不为改这一句单独提交。
@@ -367,7 +367,7 @@ new XMLParser({
 - **`feed_items.digest_date` 不随 upsert 更新**：它是「首次收录日」，更新它等于让旧条目重新出现在今天的汇总里，去重语义直接失效。
 - **调度器 runner 由参数注入**：阶段 1 用显式抛错的占位；阶段 2 传真实入口。避免为了可编译先造一个「什么都不做」的假实现。
 - **跳过条数用独立字段 `skippedCount`，不复用 `error`**：`error` 的语义是「源失败原因」，页面只对 `!ok` 的源渲染它；若把「N 条缺发布时间」塞进 `ok:true` 的 `error`，这条提示在 UI 上没有任何出口。落点：源状态条上的琥珀色标记。
-- **热度排序只用 HN points**：GitHub stars / HF likes 是仓库与模型的人气，不是单条内容的热度；混进来会把「老牌仓库发个补丁」顶到「真正被讨论的新闻」前面，且三种量纲归一化只能拍换算率，等于把主观判断藏进数字。故 stars / likes 只展示。
+- **热度排序只用 HN points**：GitHub stars / HF likes 是仓库与模型的人气，不是单条内容的热度；混进来会把「老牌仓库发个补丁」顶到「真正被讨论的新闻」前面，且三种量纲归一化只能拍换算率，等于把主观判断藏进数字。故**一期不采集、不展示 stars / likes（HN-only）**；要加展示面另开票。
 - **不用新鲜度加权**：同一汇总日的条目都是当天抓取，发布时间只用于组内排序，不参与加权；用户原话「理论上都是当天的文章，为什么还会有新鲜度区别」。
 - **摘要默认本地 27b 且异步**：用户选择质量优先，且不第一时间需要；摘要失败不阻塞入库，页面显示「无摘要」，比「模型编一段」更诚实。
 - **60 天是视图窗口 + 收录闸门，不是删除线**：视图窗口按 `digest_date` 只列最近 60 个日期，`?date=` 仍可查更早；收录闸门按 `publishedAt` 挡掉从未收录的过期候选。**已入库数据永不删除**（60 天约 7200 条、120 条/天 × 60，十几 MB），删早了不可逆。

@@ -11,7 +11,7 @@ import {
   upsertFeedItem,
 } from '../feeds/store.js'
 import { __flushSummaries, __test_resetSummaryWorker } from '../feeds/summary.js'
-import { feedRoutes } from './feeds.js'
+import { feedRoutes, __test_inFlightKeys, __test_resetRefreshInFlight } from './feeds.js'
 
 const DATE = '2026-12-05'
 
@@ -53,6 +53,7 @@ describe('feeds routes', () => {
   })
   beforeEach(() => {
     __test_resetSummaryWorker()
+    __test_resetRefreshInFlight()
     setDb(createTestDb())
   })
   afterEach(async () => {
@@ -244,6 +245,91 @@ describe('feeds routes', () => {
         payload: { date: '2026-02-30' },
       })
       expect(res.statusCode).toBe(400)
+    })
+
+    it('历史日期 → 400（历史只读，抓当前 feed 写历史 digest_date 会不可逆污染）', async () => {
+      const yesterday = (() => {
+        const d = new Date()
+        d.setDate(d.getDate() - 1)
+        return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+      })()
+      const res = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: { date: yesterday },
+      })
+      expect(res.statusCode).toBe(400)
+      expect(res.json().error).toMatch(/only allowed for today/)
+    })
+
+    it('两个不同源并发重试：都执行（不因全局单飞被静默吞掉）', async () => {
+      saveFeedDigest(localDateString(), '2026-12-05T02:00:00.000Z', [], 0)
+      const pending: Array<(res: Response) => void> = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          () =>
+            new Promise<Response>((resolve) => {
+              pending.push(resolve)
+            })
+        )
+      )
+
+      const first = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: { sourceId: 'arxiv-cl' },
+      })
+      const second = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: { sourceId: 'openai-news' },
+      })
+      expect(first.statusCode).toBe(202)
+      expect(second.statusCode).toBe(202)
+
+      await vi.waitFor(() => {
+        expect(__test_inFlightKeys().length).toBe(2)
+      })
+      expect(pending.length).toBe(2)
+
+      for (const resolve of pending) resolve(new Response('boom', { status: 500 }))
+      await vi.waitFor(() => {
+        expect(__test_inFlightKeys()).toEqual([])
+      })
+    })
+
+    it('整轮重拉与单源重试互斥 → 409（避免两份 sources_json 互相覆盖）', async () => {
+      saveFeedDigest(localDateString(), '2026-12-05T02:00:00.000Z', [], 0)
+      const pending: Array<(res: Response) => void> = []
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(
+          () =>
+            new Promise<Response>((resolve) => {
+              pending.push(resolve)
+            })
+        )
+      )
+
+      const sourceRes = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: { sourceId: 'arxiv-cl' },
+      })
+      expect(sourceRes.statusCode).toBe(202)
+
+      const full = await app.inject({
+        method: 'POST',
+        url: '/api/feeds/digest/refresh',
+        payload: {},
+      })
+      expect(full.statusCode).toBe(409)
+
+      for (const resolve of pending) resolve(new Response('boom', { status: 500 }))
+      await vi.waitFor(() => {
+        expect(__test_inFlightKeys()).toEqual([])
+      })
     })
   })
 })

@@ -110,8 +110,12 @@ async function ingestSource(
     const picked = inWindow.slice(0, FEED_MAX_ITEMS_PER_SOURCE)
 
     const fetchedAt = new Date().toISOString()
+    // 每源每日上限是「当日已收录 ≤ 20」：`--force` 同日重拉时旧条目不删，若每次都新插 20 条，
+    // 当日集合会超过 20（P3-1）。按现有条数补到 20 为止；新出现的条目留给后续日期收录。
+    let itemCount = countFeedItemsByDateSource(date, source.id)
     for (const item of picked) {
-      upsertFeedItem({
+      if (itemCount >= FEED_MAX_ITEMS_PER_SOURCE) break
+      const inserted = upsertFeedItem({
         sourceId: source.id,
         sourceName: source.name,
         guid: item.guid,
@@ -122,11 +126,12 @@ async function ingestSource(
         digestDate: date,
         fetchedAt,
       })
+      if (inserted) itemCount += 1
     }
 
     // stale：本次 feed 有可用条目，但全部早于窗口（窗口内 0 候选）；合法空 feed 归 false
     const stale = parsed.items.length > 0 && inWindow.length === 0
-    const itemCount = countFeedItemsByDateSource(date, source.id)
+    itemCount = countFeedItemsByDateSource(date, source.id)
 
     return {
       status: {
@@ -147,7 +152,8 @@ async function ingestSource(
         id: source.id,
         name: source.name,
         ok: false,
-        itemCount: 0,
+        // 失败快照不能被写成 0 条：当日本源可能已有已收录条目，0 会与列表自相矛盾。
+        itemCount: countFeedItemsByDateSource(date, source.id),
         skippedCount: 0,
         stale: false,
         via: null,
@@ -241,12 +247,18 @@ export async function refreshFeedSource(
   if (!row) return runFeedDigest({ ...options, date, force: true })
 
   const ingested = await ingestSource(source, date, options)
-  const existing = JSON.parse(row.sources_json) as FeedSourceStatus[]
+  await refreshHeat(date, options)
+
+  // 重新读一次再合并：两个不同源并发重试时，各自等 `ingestSource` 期间另一次可能已回写
+  // sources_json；用旧快照会丢掉对方的结果。这里从读到写没有 await，事件循环内是原子的。
+  const latest = getFeedDigest(date) ?? row
+  const existing = JSON.parse(latest.sources_json) as FeedSourceStatus[]
   const next = existing.map((s) => (s.id === source.id ? ingested.status : s))
   if (!existing.some((s) => s.id === source.id)) next.push(ingested.status)
 
-  await refreshHeat(date, options)
-  updateFeedDigestSources(date, next)
+  // 同步更新 generatedAt：页面轮询靠它判断「本轮已结束」；单源重试成功但时间戳不变
+  // 会让 UI 误报「重拉仍未完成」（P2-1）。
+  updateFeedDigestSources(date, next, (options.now?.() ?? new Date()).toISOString())
   if (options.enqueueSummaries !== false) {
     try {
       enqueueSummaryRun(date)

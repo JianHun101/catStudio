@@ -164,29 +164,58 @@ export const FeedItemSchema = z
     }
   })
 
-export const FeedSourceStatusSchema = z.object({
-  id: z.string().min(1),
-  name: z.string().min(1),
-  ok: z.boolean(),
-  itemCount: z.number().int().nonnegative(),
-  /** 缺发布时间 / 时间非法而跳过的条数；`ok:true` 时也要能显示（不与 error 混用） */
-  skippedCount: z.number().int().nonnegative().default(0),
-  /** 本次 feed 有内容但全部早于 60 天窗口（窗口内 0 候选） */
-  stale: z.boolean().default(false),
-  /** 实际抓取通道；`null` = 失败 */
-  via: z.enum(['direct', 'mirror']).nullable().default(null),
-  error: z.string().nullable(),
-})
+export const FeedSourceStatusSchema = z
+  .object({
+    id: z.string().min(1),
+    name: z.string().min(1),
+    ok: z.boolean(),
+    itemCount: z.number().int().nonnegative(),
+    /** 缺发布时间 / 时间非法而跳过的条数；`ok:true` 时也要能显示（不与 error 混用） */
+    skippedCount: z.number().int().nonnegative().default(0),
+    /** 本次 feed 有内容但全部早于 60 天窗口（窗口内 0 候选） */
+    stale: z.boolean().default(false),
+    /** 实际抓取通道；`null` = 失败 */
+    via: z.enum(['direct', 'mirror']).nullable().default(null),
+    error: z.string().nullable(),
+  })
+  .superRefine((source, ctx) => {
+    // 成功源不带失败原因：契约层兜住「ok:true 却 error 有值」的装配错误
+    if (source.ok && source.error !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['error'],
+        message: 'ok:true 时 error 必须为 null',
+      })
+    }
+  })
 
-export const FeedDigestSchema = z.object({
-  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
-  status: z.enum(['ready', 'missing']),
-  generatedAt: z.string().nullable(),
-  /** disabled 源数；ready 读当日快照，missing 读当前配置 */
-  disabledCount: z.number().int().nonnegative().default(0),
-  sources: z.array(FeedSourceStatusSchema),
-  items: z.array(FeedItemSchema),
-})
+export const FeedDigestSchema = z
+  .object({
+    date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+    status: z.enum(['ready', 'missing']),
+    generatedAt: z.string().nullable(),
+    /** disabled 源数；ready 读当日快照，missing 读当前配置 */
+    disabledCount: z.number().int().nonnegative().default(0),
+    sources: z.array(FeedSourceStatusSchema),
+    items: z.array(FeedItemSchema),
+  })
+  .superRefine((digest, ctx) => {
+    // ready 必有生成时间；missing 必无（两态不能混，否则页面「生成于」会显示错）
+    if (digest.status === 'ready' && digest.generatedAt === null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['generatedAt'],
+        message: 'status=ready 时 generatedAt 必须非空',
+      })
+    }
+    if (digest.status === 'missing' && digest.generatedAt !== null) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['generatedAt'],
+        message: 'status=missing 时 generatedAt 必须为 null',
+      })
+    }
+  })
 
 /** 可用日期列表（`GET /api/feeds/digests`）；只列 ready 日期 */
 export const FeedDigestDateSchema = z.object({

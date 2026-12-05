@@ -135,14 +135,26 @@ export function saveFeedDigest(
     .run(date, generatedAt, JSON.stringify(sources), disabledCount)
 }
 
-/** 只更新某日汇总的 `sources_json`（单源重试后回写；`generated_at` 保持不变） */
+/**
+ * 只更新某日汇总的 `sources_json`（单源重试后回写）。
+ *
+ * `generatedAt` 给了就一并更新：单源重试完成后页面靠 `generatedAt` 变化判定「本轮已结束」，
+ * 不改它会让 UI 误报「重拉仍未完成」。语义是「当日快照最近一次装配时间」，不是「首次生成」。
+ */
 export function updateFeedDigestSources(
   date: string,
-  sources: ReadonlyArray<FeedSourceStatus>
+  sources: ReadonlyArray<FeedSourceStatus>,
+  generatedAt?: string
 ): void {
+  if (generatedAt === undefined) {
+    getDb()
+      .prepare(`UPDATE feed_digests SET sources_json = ? WHERE date = ?`)
+      .run(JSON.stringify(sources), date)
+    return
+  }
   getDb()
-    .prepare(`UPDATE feed_digests SET sources_json = ? WHERE date = ?`)
-    .run(JSON.stringify(sources), date)
+    .prepare(`UPDATE feed_digests SET sources_json = ?, generated_at = ? WHERE date = ?`)
+    .run(JSON.stringify(sources), generatedAt, date)
 }
 
 /** 某日汇总行；未生成 ⇒ `undefined`（route 据此回 `status:'missing'`，不 404）。 */

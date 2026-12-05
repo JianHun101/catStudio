@@ -138,8 +138,12 @@ describe('feeds/store', () => {
 
     updateFeedDigestSources('2026-12-05', [status])
     expect(JSON.parse(getFeedDigest('2026-12-05')!.sources_json)).toEqual([status])
-    // 只回写 sources_json，generated_at 不变
+    // 不传 generatedAt 时只回写 sources_json（兼容路径）
     expect(getFeedDigest('2026-12-05')?.generated_at).toBe('2026-12-05T03:00:00.000Z')
+
+    // 单源重试传入新时间戳：页面靠它判定「本轮已结束」
+    updateFeedDigestSources('2026-12-05', [status], '2026-12-05T04:00:00.000Z')
+    expect(getFeedDigest('2026-12-05')?.generated_at).toBe('2026-12-05T04:00:00.000Z')
   })
 
   it('按日取条目：只取该 digest_date，按 published_at 倒序、id 倒序稳定', () => {

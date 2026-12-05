@@ -11,7 +11,7 @@
 import { SUMMARY_MATERIAL_MAX_CHARS } from './parse.js'
 
 /** 模板版本号：请求体快照的一部分，改模板必须升版本 */
-export const SUMMARY_PROMPT_VERSION = 'feed-summary-v1'
+export const SUMMARY_PROMPT_VERSION = 'feed-summary-v2'
 
 /** 材料不足哨兵：模型原样输出即按 `empty` 处理，不把哨兵写进页面 */
 export const INSUFFICIENT_MATERIAL_SENTINEL = '[材料不足]'
@@ -22,7 +22,8 @@ export const SUMMARY_SYSTEM_PROMPT = `你是前沿信息的搬运工，不是评
 1. 只依据给定材料；材料不足就只输出 ${INSUFFICIENT_MATERIAL_SENTINEL}，不要推测、不要补全。
 2. 输出不超过 120 个汉字，单段，不要 Markdown、不要列表、不要标题。
 3. 不要写「本文」「作者认为」这类套话，直接陈述事实。
-4. 保留专有名词与模型名原文，不要翻译人名/公司名/模型名。`
+4. 保留专有名词与模型名原文，不要翻译人名/公司名/模型名。
+5. 人名、职务、机构只能照抄材料：材料没有明说的归属关系（谁是哪家公司 CEO、谁是谁的父亲）不要补全，宁可不写。`
 
 export interface SummaryRequest {
   title: string

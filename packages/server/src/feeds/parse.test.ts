@@ -281,4 +281,20 @@ describe('feeds/parse · cleanSummary', () => {
     const cleaned = cleanSummary('😀'.repeat(500))
     expect(Array.from(cleaned)).toHaveLength(400)
   })
+
+  it('转义 HTML（&lt;p&gt;）：先解实体再去标签，材料不含 < >（P2-4）', () => {
+    // WordPress 类源会把整段 HTML 再转义一层；若先删标签后解实体，标签会漏进摘要材料
+    const cleaned = cleanSummary('&lt;p&gt;Hello &amp; world&lt;/p&gt;')
+    expect(cleaned).toBe('Hello & world')
+    expect(cleaned).not.toContain('<')
+    expect(cleaned).not.toContain('>')
+  })
+
+  it('转义 HTML 里的 script 块同样整体丢弃', () => {
+    const cleaned = cleanSummary(
+      '&lt;script&gt;alert(1)&lt;/script&gt;&lt;p&gt;real text&lt;/p&gt;'
+    )
+    expect(cleaned).toContain('real text')
+    expect(cleaned).not.toContain('alert')
+  })
 })

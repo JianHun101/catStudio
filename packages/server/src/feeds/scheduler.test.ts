@@ -2,8 +2,14 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
 import { createTestDb } from '../test-helpers.js'
 import { setDb, resetDb } from '../db/index.js'
 import { setLogLevel } from '../logger.js'
-import { saveFeedDigest } from './store.js'
-import { FEEDS_INITIAL_DELAY_MS, isFeedsEnabled, startFeedsScheduler } from './scheduler.js'
+import { getFeedDigest, saveFeedDigest } from './store.js'
+import { localDateString } from './date.js'
+import {
+  FEEDS_INITIAL_DELAY_MS,
+  FEEDS_TICK_INTERVAL_MS,
+  isFeedsEnabled,
+  startFeedsScheduler,
+} from './scheduler.js'
 
 /** 固定本地时钟：不依赖跑批机器的时区（`localDateString` 读的就是本地年月日） */
 const fixedNow = (): Date => new Date(2026, 11, 5, 2, 0, 0)
@@ -76,9 +82,13 @@ describe('feeds/scheduler', () => {
     stop()
   })
 
-  it('启动流程完成后 60s 首跑；只跑一次，不再有小时 tick', async () => {
+  it('启动流程完成后 60s 首跑；当天已生成后小时 tick 不重复跑', async () => {
     expect(FEEDS_INITIAL_DELAY_MS).toBe(60_000)
-    const run = vi.fn(async () => {})
+    expect(FEEDS_TICK_INTERVAL_MS).toBe(60 * 60 * 1000)
+    // 真实 runner 会写 feed_digests 行；桩也照此写，才能测「当天已生成就跳过」
+    const run = vi.fn(async () => {
+      saveFeedDigest(TODAY, new Date().toISOString(), [status], 1)
+    })
     const stop = startFeedsScheduler({ run, now: fixedNow })
 
     await vi.advanceTimersByTimeAsync(FEEDS_INITIAL_DELAY_MS - 1)
@@ -86,9 +96,33 @@ describe('feeds/scheduler', () => {
     await vi.advanceTimersByTimeAsync(1)
     expect(run).toHaveBeenCalledTimes(1)
 
-    // 用户裁决：失败不自动重试；没有小时 tick 就不会再跑
     await vi.advanceTimersByTimeAsync(3 * 60 * 60 * 1000)
     expect(run).toHaveBeenCalledTimes(1)
+    stop()
+  })
+
+  it('跨天：进程连续运行跨过本地午夜后，第二天会自动补跑一次（P1-1）', async () => {
+    let nowMs = new Date(2026, 11, 5, 23, 0, 0).getTime()
+    const now = (): Date => new Date(nowMs)
+    const run = vi.fn(async () => {
+      saveFeedDigest(localDateString(now()), new Date().toISOString(), [status], 1)
+    })
+    const stop = startFeedsScheduler({ run, now })
+
+    // 23:01 首跑（12-05）
+    await vi.advanceTimersByTimeAsync(FEEDS_INITIAL_DELAY_MS)
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(localDateString(now())).toBe('2026-12-05')
+
+    // 跨到 12-06 之后的下一个整点 tick（00:01）再跑一次
+    nowMs = new Date(2026, 11, 6, 0, 0, 0).getTime()
+    await vi.advanceTimersByTimeAsync(FEEDS_TICK_INTERVAL_MS)
+    expect(run).toHaveBeenCalledTimes(2)
+    expect(getFeedDigest('2026-12-06')).toBeDefined()
+
+    // 12-06 已生成后，下一个 tick 不重复
+    await vi.advanceTimersByTimeAsync(FEEDS_TICK_INTERVAL_MS)
+    expect(run).toHaveBeenCalledTimes(2)
     stop()
   })
 
@@ -102,7 +136,7 @@ describe('feeds/scheduler', () => {
     stop()
   })
 
-  it('单轮失败不抛出、错误进日志，且不自动重跑', async () => {
+  it('单轮失败不抛出、错误进日志，且当天不自动重跑（跨天恢复）', async () => {
     const run = vi.fn()
     run.mockRejectedValueOnce(new Error('boom'))
     const stop = startFeedsScheduler({ run, now: fixedNow })
@@ -112,6 +146,7 @@ describe('feeds/scheduler', () => {
     expect(captured.join('')).toContain('feeds 汇总失败')
     expect(captured.join('')).toContain('boom')
 
+    // 失败日没有 feed_digests 行，但本进程记住「今天已尝试」，小时 tick 不再重试
     await vi.advanceTimersByTimeAsync(2 * 60 * 60 * 1000)
     expect(run).toHaveBeenCalledTimes(1)
     stop()

@@ -32,8 +32,28 @@ import { enqueueSummaryRun } from '../feeds/summary.js'
 
 const log = createLogger('feeds')
 
-/** 手动重拉在飞守卫：连点不叠跑，第二次仍回 202（幂等接受） */
-let refreshInFlight: Promise<unknown> | null = null
+/**
+ * 手动重拉在飞守卫，按 `${date}:${sourceId ?? '*'}` 分键：
+ * - 同一目标连点 → 幂等接受（202，不叠跑）；
+ * - 同日不同源 → 各自执行（不能因为源 A 在飞就静默吞掉源 B）；
+ * - 整轮重拉与单源重试互斥（避免两份 sources_json 快照互相覆盖）→ 409。
+ */
+const refreshInFlight = new Map<string, Promise<unknown>>()
+
+/** 测试用：清空模块级在飞表（用例间隔离） */
+export function __test_resetRefreshInFlight(): void {
+  refreshInFlight.clear()
+}
+
+/** 测试用：当前在飞键（断言「不同源并发都执行」） */
+export function __test_inFlightKeys(): string[] {
+  return [...refreshInFlight.keys()]
+}
+
+function inFlightKeysForDate(date: string): string[] {
+  const prefix = `${date}:`
+  return [...refreshInFlight.keys()].filter((key) => key.startsWith(prefix))
+}
 
 /** 当日已生成但需要读当前配置的只有 `missing`；ready 读快照 */
 function currentDisabledCount(): number {
@@ -139,6 +159,8 @@ export async function feedRoutes(app: FastifyInstance): Promise<void> {
    * 手动重拉：`{ sourceId?, date? }`。
    * - `sourceId` 给了 = 只重抓该源并合并回当日快照（页面失败源行「重试此源」）；
    * - 没给 = 整轮重跑（页面「重新拉取」）。
+   * **只允许今天**：历史日期是只读快照，抓的是「当前 feed」，写进历史 `digest_date` 会
+   * 不可逆地污染历史（P2-2）；历史日期只能走 `summary-retry` 补摘要。
    * 202 立即返回，后台跑完由页面轮询 `GET /digest` 看到新 `generatedAt`。
    */
   app.post('/api/feeds/digest/refresh', async (req, reply) => {
@@ -147,23 +169,42 @@ export async function feedRoutes(app: FastifyInstance): Promise<void> {
     if (!isValidDigestDate(date)) {
       return reply.status(400).send({ error: 'date must be a valid YYYY-MM-DD date' })
     }
+    if (date !== localDateString()) {
+      return reply.status(400).send({
+        error:
+          'refresh is only allowed for today; historical dates are read-only (use summary-retry)',
+      })
+    }
 
     const sourceId = typeof body.sourceId === 'string' ? body.sourceId : undefined
     if (sourceId !== undefined && !enabledFeedSources().some((s) => s.id === sourceId)) {
       return reply.status(400).send({ error: `unknown feed source: ${sourceId}` })
     }
 
-    if (refreshInFlight === null) {
-      refreshInFlight = (
-        sourceId ? refreshFeedSource(sourceId, { date }) : refreshFeedDigest({ date })
-      )
-        .catch((err) => {
-          log.error('手动重拉失败', { date, sourceId, error: messageOf(err) })
-        })
-        .finally(() => {
-          refreshInFlight = null
-        })
+    const key = `${date}:${sourceId ?? '*'}`
+    const busy = inFlightKeysForDate(date)
+    const wholeDayBusy = busy.includes(`${date}:*`)
+    if (sourceId === undefined && busy.length > 0) {
+      return reply.status(409).send({ error: 'a refresh for this date is already in progress' })
     }
+    if (sourceId !== undefined && wholeDayBusy) {
+      return reply
+        .status(409)
+        .send({ error: 'a full refresh for this date is already in progress' })
+    }
+    if (refreshInFlight.has(key)) {
+      // 同一目标连点：幂等接受，不叠跑
+      return reply.status(202).send({ accepted: true, date, sourceId: sourceId ?? null })
+    }
+
+    const task = (sourceId ? refreshFeedSource(sourceId, { date }) : refreshFeedDigest({ date }))
+      .catch((err) => {
+        log.error('手动重拉失败', { date, sourceId, error: messageOf(err) })
+      })
+      .finally(() => {
+        refreshInFlight.delete(key)
+      })
+    refreshInFlight.set(key, task)
     return reply.status(202).send({ accepted: true, date, sourceId: sourceId ?? null })
   })
 }

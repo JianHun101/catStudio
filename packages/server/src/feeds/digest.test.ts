@@ -3,6 +3,7 @@ import { createTestDb } from '../test-helpers.js'
 import { setDb, resetDb } from '../db/index.js'
 import {
   FEED_WINDOW_DAYS,
+  refreshFeedSource,
   runFeedDigest,
   sortFeedItems,
   windowStartMs,
@@ -87,6 +88,94 @@ describe('feeds/digest · 60 天收录闸门', () => {
     expect(rows.every((r) => Date.parse(r.published_at) >= windowStartMs(DATE))).toBe(true)
     // 20 条 = 窗口内最新的 20 条（11 月 11–30 日）
     expect(rows.every((r) => Date.parse(r.published_at) >= Date.UTC(2026, 10, 11))).toBe(true)
+  })
+
+  it('同日 --force 重拉：每源当日集合不超过 20（新条目留给后续日期）', async () => {
+    const first = Array.from({ length: 20 }, (_, i) =>
+      parsedItem({
+        guid: `d1-${i}`,
+        url: `https://e.com/d1-${i}`,
+        publishedAt: new Date(Date.UTC(2026, 10, 1 + i)).toISOString(),
+      })
+    )
+    await runFeedDigest({
+      date: DATE,
+      now: NOW,
+      sources: [src('a')],
+      enqueueSummaries: false,
+      ...deps({ items: first, skippedCount: 0 }),
+    })
+    expect(getFeedItemsByDate(DATE)).toHaveLength(20)
+
+    const second = Array.from({ length: 20 }, (_, i) =>
+      parsedItem({
+        guid: `d2-${i}`,
+        url: `https://e.com/d2-${i}`,
+        publishedAt: new Date(Date.UTC(2026, 11, 1)).toISOString(),
+        title: `Second ${i}`,
+      })
+    )
+    const result = await runFeedDigest({
+      date: DATE,
+      now: NOW,
+      force: true,
+      sources: [src('a')],
+      enqueueSummaries: false,
+      ...deps({ items: second, skippedCount: 0 }),
+    })
+    expect(result.sources[0].itemCount).toBe(20)
+    expect(getFeedItemsByDate(DATE)).toHaveLength(20)
+  })
+
+  it('单源重试成功更新 generatedAt（页面轮询据此判定本轮结束，P2-1）', async () => {
+    await runFeedDigest({
+      date: DATE,
+      now: NOW,
+      sources: [src('a')],
+      enqueueSummaries: false,
+      ...deps({ items: [parsedItem()], skippedCount: 0 }),
+    })
+    const before = getFeedDigest(DATE)!.generated_at
+
+    await refreshFeedSource('a', {
+      date: DATE,
+      now: () => new Date(2026, 11, 5, 4, 0, 0),
+      sources: [src('a')],
+      enqueueSummaries: false,
+      ...deps({ items: [parsedItem()], skippedCount: 0 }),
+    })
+
+    expect(getFeedDigest(DATE)!.generated_at).not.toBe(before)
+  })
+
+  it('源失败时 itemCount 读当日实际条目数，不写成 0（快照与列表不矛盾）', async () => {
+    upsertFeedItem({
+      sourceId: 'a',
+      sourceName: 'a',
+      guid: 'keep-1',
+      title: 'T1',
+      url: 'https://e.com/keep-1',
+      summary: '材料足够长足够长足够长足够长',
+      publishedAt: '2026-11-20T00:00:00.000Z',
+      digestDate: DATE,
+      fetchedAt: '2026-12-05T02:00:00.000Z',
+    })
+    const result = await runFeedDigest({
+      date: DATE,
+      now: NOW,
+      force: true,
+      sources: [src('a')],
+      enqueueSummaries: false,
+      ...deps(
+        { items: [], skippedCount: 0 },
+        {
+          fetchFeed: async () => {
+            throw new Error('HTTP 500')
+          },
+        }
+      ),
+    })
+    expect(result.sources[0]).toMatchObject({ ok: false, itemCount: 1, error: 'HTTP 500' })
   })
 
   it('stale:true —— 本次 feed 有内容但全部早于窗口：ok:true / itemCount:0 / error:null', async () => {

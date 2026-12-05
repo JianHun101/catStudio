@@ -108,13 +108,20 @@ export function decodeHtmlEntities(input: string): string {
 }
 
 /**
- * 源描述清洗：去 script/style 块 → 去标签 → 解实体 → 折叠空白 → 截 400 字。
+ * 源描述清洗：**先解一次实体**（把 `&lt;p&gt;` 还原成真标签）→ 去 script/style 块 →
+ * 去标签 → **再解一次实体**（把 `&amp;` 等正文实体还原）→ 折叠空白 → 截 400 字。
+ *
+ * 顺序不能反：先删标签再解实体时，转义 HTML（`&lt;p&gt;Hello&lt;/p&gt;`）会在标签已被
+ * 删光之后才变成 `<p>Hello</p>`，标签直接漏进摘要材料（spec 要求「去 HTML 标签、解码
+ * 实体、截 400 字」）。二次解码是必要的：第一次解码只负责暴露转义标签，正文实体要等
+ * 标签清掉后再解，避免解码出的 `<` 又被当成标签。
  *
  * 截断按**码点**数（`Array.from`）而不是 UTF-16 长度：中文与 emoji 混合时
  * `slice(0, 400)` 可能把代理对切成半个字符。
  */
 export function cleanSummary(raw: string): string {
-  const withoutBlocks = raw.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
+  const decodedOnce = decodeHtmlEntities(raw)
+  const withoutBlocks = decodedOnce.replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, ' ')
   const withoutTags = withoutBlocks.replace(/<[^>]*>/g, ' ')
   const decoded = decodeHtmlEntities(withoutTags)
   const collapsed = decoded.replace(/\s+/g, ' ').trim()

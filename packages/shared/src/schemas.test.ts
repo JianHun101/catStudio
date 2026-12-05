@@ -382,6 +382,35 @@ describe('FeedDigestSchema', () => {
     expect(FeedItemSchema.safeParse({ ...item, url: 'ftp://example.com/a' }).success).toBe(false)
   })
 
+  it('ready ⇒ generatedAt 非空；missing ⇒ generatedAt 为 null（P3-9 契约层兜底）', () => {
+    expect(FeedDigestSchema.safeParse({ ...ready, generatedAt: null }).success).toBe(false)
+    expect(
+      FeedDigestSchema.safeParse({
+        date: '2026-12-05',
+        status: 'missing',
+        generatedAt: '2026-12-05T02:00:00.000Z',
+        disabledCount: 0,
+        sources: [],
+        items: [],
+      }).success
+    ).toBe(false)
+  })
+
+  it('ok:true ⇒ error 必须为 null（失败原因与成功态不能混用）', () => {
+    expect(
+      FeedSourceStatusSchema.safeParse({
+        id: 'x',
+        name: 'X',
+        ok: true,
+        itemCount: 1,
+        skippedCount: 0,
+        stale: false,
+        via: 'direct',
+        error: 'should be null',
+      }).success
+    ).toBe(false)
+  })
+
   it('rejects a source status with negative itemCount / skippedCount', () => {
     for (const patch of [{ itemCount: -1 }, { skippedCount: -1 }]) {
       expect(

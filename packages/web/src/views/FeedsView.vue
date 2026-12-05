@@ -74,6 +74,8 @@ const allSourcesFailed = computed(
 )
 
 const selectedLabel = computed(() => digest.value?.date ?? '')
+/** 只有「今天」允许重抓；历史日期是只读快照（服务端同样拒绝，见 P2-2） */
+const isToday = computed(() => selectedDate.value === '' || selectedDate.value === localToday())
 const canPrev = computed(() => {
   const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
   return index >= 0 && index < dates.value.length - 1
@@ -82,6 +84,13 @@ const canNext = computed(() => {
   const index = dates.value.findIndex((d) => d.date === selectedLabel.value)
   return index > 0
 })
+
+/** 本地日历日（`YYYY-MM-DD`）；服务端 `localDateString` 同一口径 */
+function localToday(): string {
+  const d = new Date()
+  const p = (n: number): string => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
 
 function flash(message: string): void {
   notice.value = message
@@ -144,8 +153,12 @@ function step(direction: -1 | 1): void {
   void load()
 }
 
-/** 轮询直到 `generatedAt` 变化（手动重拉是 202 + 后台跑，没有推送通道） */
-function pollForNewDigest(previousGeneratedAt: string | null): void {
+/**
+ * 轮询直到 `generatedAt` 变化（手动重拉是 202 + 后台跑，没有推送通道）。
+ * 单源重试同样更新 `generatedAt`（服务端 `updateFeedDigestSources`），因此成功/失败
+ * 都能结束轮询，不会在 24 秒后误报「仍未完成」（P2-1）。
+ */
+function pollForNewDigest(previousGeneratedAt: string | null, sourceId?: string): void {
   stopPolling()
   let tries = 0
   pollTimer = setInterval(() => {
@@ -156,7 +169,16 @@ function pollForNewDigest(previousGeneratedAt: string | null): void {
       if (current !== null && current !== previousGeneratedAt) {
         stopPolling()
         refreshing.value = false
-        flash(`今日汇总已生成 · ${digest.value?.items.length ?? 0} 条`)
+        if (sourceId) {
+          const source = digest.value?.sources.find((s) => s.id === sourceId)
+          flash(
+            source && !source.ok
+              ? `${source.name} 重试仍失败：${source.error || '未知错误'}`
+              : `${source?.name ?? '该源'} 重试完成`
+          )
+        } else {
+          flash(`今日汇总已生成 · ${digest.value?.items.length ?? 0} 条`)
+        }
       } else if (tries >= 12) {
         stopPolling()
         refreshing.value = false
@@ -168,12 +190,16 @@ function pollForNewDigest(previousGeneratedAt: string | null): void {
 
 async function refresh(sourceId?: string): Promise<void> {
   if (refreshing.value) return
+  if (!isToday.value) {
+    flash('历史日期只读：可补摘要，不能重新抓取')
+    return
+  }
   refreshing.value = true
   const previous = digest.value?.status === 'ready' ? digest.value.generatedAt : null
   try {
     await api.refreshFeedDigest({ sourceId, date: selectedDate.value || undefined })
     flash(sourceId ? '已提交该源重试，正在后台抓取…' : '已提交重新拉取，正在后台抓取…')
-    pollForNewDigest(previous)
+    pollForNewDigest(previous, sourceId)
   } catch (err: unknown) {
     refreshing.value = false
     flash(err instanceof Error && err.message ? err.message : '重拉失败')
@@ -186,7 +212,8 @@ async function retrySummaries(): Promise<void> {
   retrying.value = true
   try {
     const result = await api.retryFeedSummaries(date)
-    flash(result.queued > 0 ? `已入队 ${result.queued} 条摘要` : '没有需要补的摘要')
+    // queued:0 有两种含义：无待补条目，或已在队列/在跑——不能写成「没有需要补的摘要」
+    flash(result.queued > 0 ? `已入队 ${result.queued} 条摘要` : '摘要已在队列中，或没有待补条目')
     setTimeout(() => {
       if (alive) void load(true).then(() => void loadDates())
     }, 3000)
@@ -199,8 +226,9 @@ async function retrySummaries(): Promise<void> {
 
 function sourceStatusText(source: FeedDigest['sources'][number]): string {
   if (!source.ok) return source.error || '未知错误'
-  if (source.stale) return '最近更新早于 60 天 · 今日无新增'
-  if (source.itemCount === 0) return '今日无新增'
+  const day = isToday.value ? '今日' : '该日'
+  if (source.stale) return `最近更新早于 60 天 · ${day}无新增`
+  if (source.itemCount === 0) return `${day}无新增`
   return `${source.itemCount} 条`
 }
 
@@ -291,8 +319,10 @@ onBeforeUnmount(() => {
           <span v-if="failedSources.length > 0" class="feeds-status-item feeds-status-warn">
             {{ failedSources.length }} 个源未能直连，可能需要代理
           </span>
+          <span v-if="!isToday" class="feeds-status-item">历史日期只读 · 可补摘要</span>
           <span class="feeds-status-actions">
             <button
+              v-if="isToday"
               type="button"
               class="feeds-action"
               :disabled="refreshing"
@@ -327,9 +357,11 @@ onBeforeUnmount(() => {
               <strong>{{ source.name }}</strong>
               <span>{{ source.error || '未知错误' }}</span>
               <button
+                v-if="isToday"
                 type="button"
                 class="feeds-inline-retry"
                 :disabled="refreshing"
+                title="重新抓取该源并合并回今日快照"
                 @click="refresh(source.id)"
               >
                 重试此源
@@ -358,19 +390,20 @@ onBeforeUnmount(() => {
         </ul>
 
         <div v-if="digest.status === 'missing'" class="feeds-state">
-          <p>今日汇总还没生成（{{ digest.date }}）。</p>
-          <p class="feeds-hint">
-            server 启动流程完成后 60 秒会在后台检查并生成；也可以点上方「重新拉取」。
+          <p>{{ isToday ? '今日' : '该日' }}汇总还没生成（{{ digest.date }}）。</p>
+          <p v-if="isToday" class="feeds-hint">
+            server 启动流程完成后 60
+            秒会在后台检查并生成，之后每小时检查一次；也可以点上方「重新拉取」。
           </p>
         </div>
 
         <div v-else-if="allSourcesFailed" class="feeds-state feeds-state-error">
-          <p>今日汇总已尝试抓取，但所有源都失败了。</p>
+          <p>{{ isToday ? '今日' : '该日' }}汇总已尝试抓取，但所有源都失败了。</p>
           <p class="feeds-hint">失败原因见上方横幅；不会自动重试，可点「重新拉取」或单源重试。</p>
         </div>
 
         <div v-else-if="digest.items.length === 0" class="feeds-state">
-          <p>今日汇总已生成，但没有任何新条目。</p>
+          <p>{{ isToday ? '今日' : '该日' }}汇总已生成，但没有任何新条目。</p>
           <p class="feeds-hint">已收录过的条目不会重复出现；源状态见上方每源一行。</p>
         </div>
 
@@ -821,8 +854,18 @@ onBeforeUnmount(() => {
   background: var(--bg-raised);
 }
 
+/* 头版：前三条不仅换边框色，字号也要有层级差（spec「版式决定展示尺寸」） */
 .heat-item-top {
   border-color: rgba(217, 154, 43, 0.45);
+  padding: 14px 14px;
+}
+
+.heat-item-top .heat-rank {
+  font-size: 22px;
+}
+
+.heat-item-top .feed-item-title {
+  font-size: 17px;
 }
 
 .heat-rank {

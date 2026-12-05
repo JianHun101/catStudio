@@ -75,15 +75,13 @@ status: active
 | lint            | `node scripts/lint.js` → 3 个包类型检查通过                                                                                                                                                                 |
 | 构建            | `tsc` 通过；`dist/server/src/feeds/sources.json` 已随 import 产出（构建版不会缺 JSON）                                                                                                                      |
 
-**A1–A6 状态**：A1 的阶段 1 面已覆盖（去重 / 同日跳过 / 迁移 / 路由）；RSS/Atom、排序、
-摘要异步、60 天两处适用面、安全基线夹具属于阶段 2。A2/A4/A6 需 CLI + 真实 fetch / 摘要，
-阶段 2。A3 真机截图待阶段 2 有数据后跑。A5 的 `feeds scheduler skipped (probe mode)`
-已有单测钉住，真机探针实例留阶段 2 一并自证。
+**A1–A6 状态（阶段 2 提交 `c5452e37` 后）**：A1/A2/A4/A5/A6 已由阶段 2 实跑覆盖（全量测试、
+真实 CLI、探针实例日志、补摘要幂等）；A3 真机截图与 3 条摘要抽检见
+`docs/run/feed-digest/a3-evidence.md`。上表是阶段 1 的历史证据，保留不改写。
 
 ### Open Questions
 
-1. **阶段 1 的默认 runner 抛错**：文案里的「待 fast-xml-parser 依赖审批」已过时（依赖已批）。
-   阶段 2 接线时同批改文案，**不为改这一句单独提交**。
+1. ~~**阶段 1 的默认 runner 抛错**~~：阶段 2 已接真实 `runFeedDigest`，旧文案不再存在。
 2. **`generatedAt` 在 `missing` 态为 `null`**：已写进 shared schema 与 spec，**按该段定稿，
    不再是待裁项**。
 3. **arXiv cs.CV 当前 403**：配置保留 `disabled: true`；若要求 6 个启用源必须含它，
