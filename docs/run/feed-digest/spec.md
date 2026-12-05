@@ -8,27 +8,29 @@ status: active
 
 ## 目标
 
-一个**完整的垂直切片**：源清单 → 抓取解析 → 每日一次汇总 → 带**原链接**的「前沿」页。
+一个**完整的垂直切片**：源清单 → 抓取解析 → 每日一次汇总 → 带**原链接**的「前沿」页。**出口形态待用户裁决**：若用户选推送、邮件或落文件，末段「前沿页」替换为对应投递面，前四段不变。
 
-三条不可退化的产品约束：
+四条不可退化的产品约束（与出口形态无关）：
 
 1. **每条都能点回原文核对**——页面保留原始链接，判断权留给用户。
 2. **摘要只取源数据自带的 description/summary**，去 HTML 标签、解码实体、截 200 字；**禁止用 LLM 生成或翻译**。
-3. **源失败不静默**——单源失败不影响其他源，失败原因进 `sources[].error` 并在页面顶部显示；全失败也不静默。
+3. **源失败不静默**——单源失败不影响其他源，失败原因进 `sources[].error` 并由输出层显示（页面形态下为顶部横幅）；全失败也不静默。
+4. **被跳过的条目也不静默**——缺发布时间（或日期解析失败）而跳过的条数进 `sources[].skippedCount`，输出层必须显示（页面形态下为源行标注 / 页脚）；不能只写进 `error` 然后被“只渲染失败源”的 UI 吞掉。
 
 ## 形态（待用户裁决，实施不得据此推定）
 
-| 项     | 决定                                                                                               |
-| ------ | -------------------------------------------------------------------------------------------------- |
-| 触发   | server 启动补跑一次 + 每小时 tick（当天已生成则跳过）+ 手动 CLI 作为后备                           |
-| 存储   | SQLite 两张表：`feed_items`（条目）、`feed_digests`（每日汇总 + 每源成败快照）                     |
-| 去重   | 同源按 `guid`（Atom 等价字段 `<id>`）→ 缺失回退 `url` 唯一；已收录的条目不再出现在后续日期的汇总里 |
-| 上限   | 每源每日最多 20 条；发布时间早于 30 天的丢弃                                                       |
-| 源失败 | 单源失败不影响其他源，失败原因进 `sources[].error` 并在页面顶部显示；**全失败也不静默**            |
-| 摘要   | 取源数据里的 description/summary，去 HTML 标签、解码实体、截 200 字；不调 LLM                      |
-| 时区   | 汇总日期 = server 进程本地时区日期                                                                 |
+| 项     | 决定                                                                                                                               |
+| ------ | ---------------------------------------------------------------------------------------------------------------------------------- |
+| 触发   | server 启动补跑一次 + 每小时 tick（当天已生成则跳过）+ 手动 CLI 作为后备                                                           |
+| 存储   | SQLite 两张表：`feed_items`（条目）、`feed_digests`（每日汇总 + 每源成败快照）                                                     |
+| 去重   | 同源按 `guid`（Atom 等价字段 `<id>`）→ 缺失回退 `url` 唯一；已收录的条目不再出现在后续日期的汇总里                                 |
+| 上限   | 每源每日最多 20 条；发布时间早于 30 天的丢弃                                                                                       |
+| 源失败 | 单源失败不影响其他源，失败原因进 `sources[].error` 并由输出层显示（页面形态下为顶部横幅）；**全失败也不静默**                      |
+| 跳过   | 缺发布时间 / 日期非法的条目跳过并计入 `sources[].skippedCount`，由输出层单独显示（页面形态下为源行标注 / 页脚）；不与 `error` 混用 |
+| 摘要   | 取源数据里的 description/summary，去 HTML 标签、解码实体、截 200 字；不调 LLM                                                      |
+| 时区   | 汇总日期 = server 进程本地时区日期                                                                                                 |
 
-> 下表是店长当时的单方选择，**不是用户裁决**。出口形态、源范围、汇总口径、主题范围、节奏五项待用户确认（见「待用户确认」节）；用户裁决与此表冲突时，以用户裁决为准，本表作废重写。
+> 上表是店长当时的单方选择，**不是用户裁决**。出口形态、源范围、汇总口径、主题范围、节奏五项待用户确认（见「待用户确认」节）；用户裁决与此表冲突时，以用户裁决为准，本表作废重写。
 
 ## 接口契约（`packages/shared/src/schemas.ts` 的 Zod 是单一事实源）
 
@@ -38,16 +40,22 @@ GET /api/feeds/digest?date=2026-12-05        // 省略=今天；格式非法 →
   "date": "2026-12-05",
   "status": "ready",                          // ready | missing（未生成=missing，不返回 404）
   "generatedAt": "2026-12-05T02:00:00.000Z",
-  "sources": [{ "id": "arxiv-cl", "name": "arXiv cs.CL", "ok": true, "itemCount": 12, "error": null }],
+  "sources": [{ "id": "arxiv-cl", "name": "arXiv cs.CL", "ok": true, "itemCount": 12,
+                "skippedCount": 0, "error": null }],
   "items": [{ "id": 1, "sourceId": "arxiv-cl", "sourceName": "arXiv cs.CL",
               "title": "…", "url": "https://arxiv.org/abs/…", "summary": "…",
               "publishedAt": "2026-12-04T00:00:00.000Z" }]
 }
 ```
 
+**`skippedCount` 的语义**：只计「因缺发布时间或日期解析失败而跳过」的条数；`error` 只承载失败原因（`ok:false` 时非空），`ok:true` 时 `error` 恒为 `null`。两者不许混用——`error` 同时承载降级提示时，只筛 `!ok` 的页面会把提示整段吞掉。`skippedCount` 缺省为 0，老数据/老测试按 0 处理。
+
+**契约落地状态（别把本节当已实现）**：上面这段是店长在 `f1016738` 之后对**契约的修订**，`packages/shared/src/schemas.ts` 的 `FeedSourceStatusSchema` 目前**还没有** `skippedCount`，`FeedsView.vue` 也还没渲染它。形态裁决前代码冻结，故本轮只改 spec，不动代码；下一笔正当提交同批改 shared schema（`skippedCount: z.number().int().nonnegative().default(0)`）、`store`/路由装配与页面。审查者若要验「契约已落地」，看这一段就是未落地。
+
 **实施期补充（不改契约主体，只补未画出的那一态）**：`status:'missing'` 时 `generatedAt` 为
 `null`、`sources` / `items` 为空数组。理由：未生成没有「生成时刻」可给，写空串或伪造时间
 都会让前端把「没生成」读成「生成过但为空」。Zod 的 `generatedAt` 因此是 `string | null`。
+**此条已定，不再作为待裁项**（tickets 的 OQ2 已按本段关闭）；若要改成「缺省不返回」，需重开这一条。
 
 **日期校验比「形状」严一档**：除 `YYYY-MM-DD` 外还拒不存在的日历日（`2026-02-30`、
 `2026-13-01`）。`new Date` 会把它们静默进位成另一天，只按形状放行就会用「3 月 2 日」的
@@ -61,8 +69,9 @@ GET /api/feeds/digest?date=2026-12-05        // 省略=今天；格式非法 →
 - 全文抓取
 - 注入飞轮 prompt
 - MCP 工具
-- 推送（出口形态待用户裁决；若用户选推送，本节改为「不做 LLM 撰写摘要」，投递本身移出「不做」）
 - 除解析库（`fast-xml-parser`）外的新依赖
+
+**待定（随出口形态）**：推送 / 邮件 / 落文件投递本身——用户未选之前，既不列为「不做」，也不列为一期必做。若选推送 / 邮件 / 落文件，只允许代码从 DB 字段装配文本，不得由 LLM 撰写（见「待用户确认」第 6 项）。
 
 ## 待用户确认（阻塞：形态裁决）
 
@@ -73,7 +82,7 @@ GET /api/feeds/digest?date=2026-12-05        // 省略=今天；格式非法 →
 3. **汇总内容**：只搬标题、来源、时间、原链接；还是允许模型做摘要与中文翻译？
 4. **主题范围**：只做 AI 前沿一个固定主题，还是任意主题可配？
 5. **节奏**：每小时 tick 补跑 + 同日已生成即跳过，够不够？还是要固定时点一次？
-6. **若选推送**：汇总文本必须由代码从 DB 字段装配，不得由 LLM 撰写——否则「禁止 LLM 摘要」会在投递层失效。
+6. **若选推送 / 邮件 / 落文件**：汇总文本必须由代码从 DB 字段装配，不得由 LLM 撰写——否则「禁止 LLM 摘要」会在投递层失效。
 
 ## 源清单与可达性实测（2026-12-05，本会话）
 
@@ -105,9 +114,19 @@ GET /api/feeds/digest?date=2026-12-05        // 省略=今天；格式非法 →
 
 > **冻结状态**：本节选项、fixture 与停止条件已按 2026-12-05 两轮审查意见修订，但**尚未冻结**——冻结需在用户裁决形态后由审查者确认。此前任何「已冻结」的引用都是错的；阶段 2 不得以本节「已定」为由启动。
 
-选型 `fast-xml-parser@^5.12.1`：6 个运行时依赖（strnum / is-unsafe / xml-naming / fast-xml-builder / @nodable/entities / path-expression-matcher），解压约 1.3 MB，5.12.1 走 OIDC provenance 发布。**不写「零依赖、体积小」**——那是旧记忆，实测不成立。批准边界与 CVE 往来见本会话审查消息；选项事实核对自 `https://unpkg.com/fast-xml-parser@5.12.1/lib/fxp.d.cts` 与同版本 `package.json`（2026-12-05）。本节只记「怎么落」。
+选型 `fast-xml-parser@^5.12.1`：6 个运行时依赖（strnum / is-unsafe / xml-naming / fast-xml-builder / @nodable/entities / path-expression-matcher），解压约 1.3 MB，5.12.1 走 OIDC provenance 发布。**不写「零依赖、体积小」**——那是旧记忆，实测不成立。
 
-### 1. 解析选项（冻结）
+**为什么把 DOCTYPE 当硬拒收（不依赖「升到最新版」）**：近一年同族 CWE-776 实体膨胀 DoS 有三条，其中两条是同一套限额机制被绕过——升版本只能挡已知样本，不能替代调用侧的拒收。落进文档避免会话压缩后失去依据：
+
+| CVE            | 影响版本             | 修复版本 |
+| -------------- | -------------------- | -------- |
+| CVE-2026-26278 | 4.1.3 – 5.3.5        | 5.3.6    |
+| CVE-2026-33036 | 4.0.0-beta.3 – 5.5.5 | 5.5.6    |
+| CVE-2026-73569 | 5.9.3 – 5.10.0       | 5.10.1   |
+
+选项事实核对自 `https://unpkg.com/fast-xml-parser@5.12.1/lib/fxp.d.cts` 与同版本 `package.json`（2026-12-05）。本节只记「怎么落」。
+
+### 1. 解析选项（随形态定稿冻结；此前不得称「已冻结」）
 
 ```ts
 new XMLParser({
@@ -148,17 +167,25 @@ new XMLParser({
 
 ### 4. 映射约定
 
-| 项            | 规则                                                                                                                                                            |
-| ------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| RSS `<link>`  | `isArray` 已把 channel / item 的 `link` 都变数组 → 取 `link[0]`                                                                                                 |
-| Atom `<link>` | 从 `link[]` 取 `rel === 'alternate'`；**缺 `rel` 时默认即 alternate**，按 alternate 处理                                                                        |
-| RSS `<guid>`  | 带属性时解析成 `{ '@_isPermaLink': 'false', '#text': 'abc' }` → 取 `#text`，不把对象塞给 `z.string()`                                                           |
-| 去重键        | `guid` / Atom `id` → 缺失回退 `url`；顺序固定，Atom 不许静默退化成 url 去重                                                                                     |
-| 纯数字标题    | `parseTagValue:false` 已挡住 strnum；映射层不再做类型猜测                                                                                                       |
-| 发布时间      | RSS 取 `pubDate`；Atom 取 `published`，缺失取 `updated`；**禁止用抓取时刻兜底**（那会把旧条目伪装成今天，直接废掉「30 天外丢弃」）                              |
-| 时间缺失      | 单条两字段都缺 → 跳过该条（不入摘要、不参与 30 天过滤），并入该源 `error` 的「N 条缺发布时间」提示；该源**全部**条目都缺 → 判源失败（`ok:false`），不静默返回空 |
+| 项            | 规则                                                                                                                                           |
+| ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| RSS `<link>`  | `isArray` 已把 channel / item 的 `link` 都变数组 → 取 `link[0]`                                                                                |
+| Atom `<link>` | 从 `link[]` 取 `rel === 'alternate'`；**缺 `rel` 时默认即 alternate**，按 alternate 处理                                                       |
+| RSS `<guid>`  | 带属性时解析成 `{ '@_isPermaLink': 'false', '#text': 'abc' }` → 取 `#text`，不把对象塞给 `z.string()`                                          |
+| 去重键        | `guid` / Atom `id` → 缺失回退 `url`；顺序固定，Atom 不许静默退化成 url 去重                                                                    |
+| 纯数字标题    | `parseTagValue:false` 已挡住 strnum；映射层不再做类型猜测                                                                                      |
+| 发布时间      | RSS 取 `pubDate`；Atom 取 `published`，缺失取 `updated`；**禁止用抓取时刻兜底**（那会把旧条目伪装成今天，直接废掉「30 天外丢弃」）             |
+| 时间缺失      | 单条两字段都缺 → 跳过该条（不入摘要、不参与 30 天过滤），该源 `skippedCount += 1`；该源**全部**条目都缺 → 判源失败（`ok:false`），不静默返回空 |
+| 时间非法      | 字段存在但 `new Date` 得 Invalid Date → 与「时间缺失」同路径处理并计入 `skippedCount`，不许静默放行或乱序                                      |
 
-> `packages/shared/src/schemas.ts` 的 `FeedItemSchema` 注释现写「源没有发布时间时用抓取时刻兜底」，与本表冲突。阶段 1 无解析层，该注释尚未成为行为；**阶段 2 写 `parse.ts` 时按本表实现，并同批改掉该注释**，不改契约字段类型。
+> **「抓取时刻兜底」旧口径的复述面共 4 处，阶段 2 同批扫掉**（按 AGENTS.md「改规则语义必须扫复述文本」，只改一处等于留三句假话）：
+>
+> 1. `packages/shared/src/schemas.ts` 的 `FeedItemSchema` 注释；
+> 2. `packages/server/src/feeds/store.ts` 的 `FeedItemRow.publishedAt` 注释；
+> 3. `packages/server/src/db/migrations.ts` 的 `published_at` 列注释；
+> 4. `packages/web/src/views/FeedsView.vue` 文件头注释仍写「三条不可退化的产品约束」（spec 已四条）。
+>
+> 阶段 1 无解析层，前三处时间注释尚未成为行为；阶段 2 写 `parse.ts` 时按本表实现并同批改注释。`feed_items.published_at` **保持 NOT NULL**——缺时间的条目是「不入库」，不是「写 null」，不改列约束、不引入可空。
 
 **命名空间**：默认 `removeNSPrefix:false`，6 源实测均无前缀。若将来接入带 `atom:` 前缀的源，会得 0 条 → 按「0 条即抛错」响失败，不静默；届时单独开单决定是否开 `removeNSPrefix`。
 
@@ -168,22 +195,23 @@ new XMLParser({
 
 ### 6. fixture 清单（阶段 2 单测入库）
 
-| fixture                                                       | 期望                                                                                        |
-| ------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
-| 正常 RSS 2.0 / Atom                                           | 条目数、字段、原链接正确                                                                    |
-| 序言含 `<!DOCTYPE`                                            | 源失败，`error` 含 DOCTYPE                                                                  |
-| 序言含小写 `<!doctype`                                        | 源失败（大小写不敏感）                                                                      |
-| CDATA 内含 `<!DOCTYPE html>` 的合法 feed                      | **通过**                                                                                    |
-| 注释内含 `<!DOCTYPE` 的合法 feed                              | **通过**                                                                                    |
-| 注释里先放 `<![CDATA[`、**DOCTYPE 位于 `-->` 之后**的对抗样本 | **拒收**（DOCTYPE 已在注释结束后、属 TEXT 态，证明扫描器没被假 CDATA 骗过）                 |
-| 根元素之后再出现 DOCTYPE 的畸形文档                           | 拒收                                                                                        |
-| 解压后 5MB+ body                                              | 源失败（body 上限）                                                                         |
-| `Content-Length` 远小于解压体积的 gzip 样本                   | 源失败（证明累计的是解压后字节，不是 `Content-Length`；identity 响应的 5MB 样本验不出这条） |
-| Atom 条目缺 `published` 但有 `updated`                        | 用 `updated` 作为 `publishedAt`                                                             |
-| Atom 条目两者都缺                                             | 跳过该条并在源 `error` 留 N 条提示；全缺则源失败                                            |
-| 深嵌套 200 层                                                 | 按实测：抛错即通过；静默截断即不通过                                                        |
-| 5MB 密集 `&amp;` / `&#38;`                                    | 全量解析通过（定 `maxEntityCount`）                                                         |
-| 0 条有内容                                                    | 抛错                                                                                        |
+| fixture                                                       | 期望                                                                                                  |
+| ------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------- |
+| 正常 RSS 2.0 / Atom                                           | 条目数、字段、原链接正确                                                                              |
+| 序言含 `<!DOCTYPE`                                            | 源失败，`error` 含 DOCTYPE                                                                            |
+| 序言含小写 `<!doctype`                                        | 源失败（大小写不敏感）                                                                                |
+| CDATA 内含 `<!DOCTYPE html>` 的合法 feed                      | **通过 = 源 `ok:true` + 条目数正确 + 该条 `summary` 含 CDATA 内文本**（被丢成空串不算通过）           |
+| 注释内含 `<!DOCTYPE` 的合法 feed                              | **通过 = 源 `ok:true` + 条目数正确 + `summary` 为注释后的正文**（不得把注释文本当内容，也不得丢条目） |
+| 注释里先放 `<![CDATA[`、**DOCTYPE 位于 `-->` 之后**的对抗样本 | **拒收**（DOCTYPE 已在注释结束后、属 TEXT 态，证明扫描器没被假 CDATA 骗过）                           |
+| 根元素之后再出现 DOCTYPE 的畸形文档                           | 拒收                                                                                                  |
+| 解压后 5MB+ body                                              | 源失败（body 上限）                                                                                   |
+| `Content-Length` 远小于解压体积的 gzip 样本                   | 源失败（证明累计的是解压后字节，不是 `Content-Length`；identity 响应的 5MB 样本验不出这条）           |
+| Atom 条目缺 `published` 但有 `updated`                        | 用 `updated` 作为 `publishedAt`                                                                       |
+| Atom 条目两者都缺                                             | 跳过该条并计入 `skippedCount`；全缺则源失败                                                           |
+| 发布时间字段存在但值非法（`not-a-date`）                      | 与缺失同路径：跳过并计入 `skippedCount`，不静默放行                                                   |
+| 深嵌套 200 层                                                 | 按实测：抛错即通过；静默截断即不通过                                                                  |
+| 5MB 密集 `&amp;` / `&#38;`                                    | 全量解析通过（限额按 §1 口径，**不由此 fixture 定值**）                                               |
+| 0 条有内容                                                    | 抛错                                                                                                  |
 
 ## Gate Report（spec-gate，实施前检查）——⚠️ 已作废
 
@@ -201,10 +229,10 @@ new XMLParser({
 
 ## 验收（A1–A5）
 
-- **A1** `pnpm test:server` 全绿；新增测试覆盖：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求、单源 500 隔离、同 guid 去重、30 天外丢弃；**「安全基线」§6 的 fixture 清单全部通过**（含 DOCTYPE 拒收、CDATA/注释内 DOCTYPE 放行、假 CDATA 对抗、5MB body 上限、深嵌套 200 层、密集实体引用全量通过）。
-- **A2** worktree 内 `pnpm --filter @cat-study/server feeds:fetch` 退出码 0，打印每源状态与今日条数；随后探针实例 `CATSTUDY_PROBE_MODE=1` 起 server，`/api/feeds/digest` 返回同一批，≥3 源 `ok:true`，每条 `url` 以 `http` 开头。
-- **A3**（仅用户选「平台页面」时适用；若选推送/邮件，换投递层验收，本节重写）页面真机自证：入口可见、列表可读、点标题新标签打开原链接、源失败横幅、空态；**附截图路径**。
-- **A4** 断网（或注入全失败 fetch）跑 `feeds:fetch --force`：接口仍 200，`sources` 全 `ok:false` 且 `error` 有文本。
+- **A1** worktree 内测试全绿，命令必须是能直接跑的那条：仓库根 `node node_modules/vitest/vitest.mjs run`（全量，190 files / 4363 tests），或 `packages/server` 目录下 `node node_modules/vitest/vitest.mjs run`（只跑 server）。**不写 `pnpm test:server`**——worktree 里它的 `pnpm --filter` 入口会被 `node_modules` junction 拒（tickets「验收证据」已记这条实测）。新增测试覆盖：RSS/Atom/CDATA/实体、0 条抛错、同日二次调用零网络请求、单源 500 隔离、同 guid 去重、30 天外丢弃、**缺时间/非法时间计入 `skippedCount` 且 `ok:true` 时 `error:null`**；**「安全基线」§6 的 fixture 清单全部通过**（含 DOCTYPE 拒收、CDATA/注释内 DOCTYPE 放行、假 CDATA 对抗、5MB body 上限、深嵌套 200 层、密集实体引用全量通过）。
+- **A2** 从 `packages/server` 目录跑 `node --import tsx src/feeds/cli.ts --force`（`tsx` 已在 server devDependencies；同 A1，worktree 里 `pnpm --filter` 入口不可用，`feeds:fetch` script 只在主仓库用），退出码 0，打印每源状态与今日条数（**与出口形态无关**）；随后探针实例 `CATSTUDY_PROBE_MODE=1` 起 server，`/api/feeds/digest` 返回同一批，≥3 源 `ok:true`，每条 `url` 以 `http` 开头（**这半句仅用户选「平台页面」时适用；若选推送 / 邮件 / 落文件，按投递层改写为「投递文本含同一批条目且逐条带原链接」**）。
+- **A3**（仅用户选「平台页面」时适用；若选推送 / 邮件 / 落文件，换投递层验收，本节重写）页面真机自证：入口可见、列表可读、点标题新标签打开原链接、源失败横幅、**`ok:true` 且 `skippedCount>0` 的源显示「N 条缺发布时间已跳过」（不能只渲染失败源把它吞掉）**、空态；**附截图路径**。
+- **A4** 断网（或注入全失败 fetch）跑 A2 的同一条 CLI（`packages/server` 目录下 `node --import tsx src/feeds/cli.ts --force`）：接口仍 200，`sources` 全 `ok:false` 且 `error` 有文本（**「接口仍 200」半句仅平台页面 / 保留 HTTP 接口时适用；推送 / 邮件 / 落文件形态下改为「投递层仍产出全失败报告，不静默跳过」**）。
 - **A5** 探针启动日志出现 `feeds scheduler skipped (probe mode)`，且不发起抓取。
 
 ## 阶段划分
@@ -212,9 +240,9 @@ new XMLParser({
 - **阶段 1（不碰依赖，已落地于提交 `7ffeb6dd`，当前不合并不推远端）**：shared Zod schema；迁移两张表；源清单 + 配置校验；store；scheduler；路由 + 注册；`FeedsView` + App 入口；`.env.example`；本 spec + `tickets.md`。
 - **阶段 2（依赖已批，但阻塞于形态裁决；形态定稿且安全基线冻结后启动）**：`feeds/parse.ts`（RSS 2.0/Atom 自动判别、实体 + CDATA、0 条有内容即抛错）、`feeds/fetch.ts`（10s 超时、逐源隔离）、`feeds/digest.ts`（装配 + 落库）、`feeds/cli.ts` + `package.json` 的 `feeds:fetch`、上述模块单测；再把 scheduler 的默认 runner 换成 `digest.ts` 入口。
 
-**阶段 1 的已知未完成项**：`scheduler.ts` 的默认 runner 显式抛错（「阶段 2 待依赖审批」），
-不是静默空转。这样在阶段 1 实例上，10s 后的首跑会在日志里明确说明「抓取层还没接线」；
-阶段 2 接线后该错误消失。
+**阶段 1 的已知未完成项**：`scheduler.ts` 的默认 runner 显式抛错，不是静默空转；但错误文案
+原文是 `feeds digest runner 尚未接线：阶段 2（parse/fetch/digest）待 fast-xml-parser 依赖审批`——**该原因已过时**（依赖已批，真实阻塞是形态裁决）。这不是行为缺陷，
+阶段 2 接线时同批改文案；**不为改这一句单独提交**，免得在形态未定时再动分支。
 
 ## 决策留痕
 
@@ -227,6 +255,11 @@ new XMLParser({
   重新出现在今天的汇总里，去重语义直接失效。
 - **调度器 runner 由参数注入**：阶段 1 用显式抛错的占位；阶段 2 传真实入口。避免为了
   可编译先造一个「什么都不做」的假实现。
+- **跳过条数用独立字段 `skippedCount`，不复用 `error`**：`error` 的语义是「源失败原因」，
+  页面只对 `!ok` 的源渲染它；若把「N 条缺发布时间」塞进 `ok:true` 的 `error`，这条提示
+  在 UI 上没有任何出口，等于从「没记录」变成「记录了没人看」。落点：源状态条上的
+  琥珀色标记（仅一次性原型中的示意；该原型不在本 worktree，定稿后按 `grilling.md`
+  删除，**不作为设计依据，也不表示用户已确认**——形态仍待用户裁决）。
 
 ## 相关文件
 
