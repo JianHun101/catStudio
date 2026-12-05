@@ -7,6 +7,9 @@ import {
   SessionUpdateSchema,
   MessageSendSchema,
   EmbeddingConfigSchema,
+  FeedItemSchema,
+  FeedSourceStatusSchema,
+  FeedDigestSchema,
 } from './schemas.js'
 
 // ─── AgentConfigSchema ─────────────────────────────
@@ -279,5 +282,69 @@ describe('EmbeddingConfigSchema', () => {
       apiKey: 'key',
     })
     expect(result.success).toBe(false)
+  })
+})
+
+// ─── 前沿每日汇总（FD-1）──────────────────────────
+
+describe('FeedDigestSchema', () => {
+  const ready = {
+    date: '2026-12-05',
+    status: 'ready',
+    generatedAt: '2026-12-05T02:00:00.000Z',
+    sources: [
+      { id: 'arxiv-cl', name: 'arXiv cs.CL', ok: true, itemCount: 12, error: null },
+      { id: 'qbitai', name: '量子位', ok: false, itemCount: 0, error: 'HTTP 500' },
+    ],
+    items: [
+      {
+        id: 1,
+        sourceId: 'arxiv-cl',
+        sourceName: 'arXiv cs.CL',
+        title: 'A paper',
+        url: 'https://arxiv.org/abs/2412.00001',
+        summary: '摘要',
+        publishedAt: '2026-12-04T00:00:00.000Z',
+      },
+    ],
+  }
+
+  it('accepts a ready digest with per-source status', () => {
+    expect(FeedDigestSchema.safeParse(ready).success).toBe(true)
+  })
+
+  it('accepts the missing state (generatedAt null / empty arrays) — 未生成不是 404', () => {
+    const missing = {
+      date: '2026-12-05',
+      status: 'missing',
+      generatedAt: null,
+      sources: [],
+      items: [],
+    }
+    expect(FeedDigestSchema.safeParse(missing).success).toBe(true)
+  })
+
+  it('rejects a malformed date / unknown status', () => {
+    expect(FeedDigestSchema.safeParse({ ...ready, date: '2026-12-5' }).success).toBe(false)
+    expect(FeedDigestSchema.safeParse({ ...ready, status: 'pending' }).success).toBe(false)
+  })
+
+  it('rejects a non-URL item link（原链接是承重字段，不能是空串/相对路径）', () => {
+    const [item] = ready.items
+    expect(FeedItemSchema.safeParse({ ...item, url: '/relative/path' }).success).toBe(false)
+    // zod 的 `.url()` 放行 ftp；原链接契约只收 http(s)
+    expect(FeedItemSchema.safeParse({ ...item, url: 'ftp://example.com/a' }).success).toBe(false)
+  })
+
+  it('rejects a source status with negative itemCount', () => {
+    expect(
+      FeedSourceStatusSchema.safeParse({
+        id: 'x',
+        name: 'X',
+        ok: true,
+        itemCount: -1,
+        error: null,
+      }).success
+    ).toBe(false)
   })
 })

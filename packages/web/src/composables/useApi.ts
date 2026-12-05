@@ -1,5 +1,6 @@
 import type {
   ExecutionMeta,
+  FeedDigest,
   Message,
   SessionConfig,
   SessionGroup as SharedSessionGroup,
@@ -693,6 +694,10 @@ export const api = {
 
   /** 技能清单（斜杠命令补全数据源；CLI 原生消费 skill，本端点只喂下拉不做注入） */
   getSkills: () => request<{ ok: boolean; skills: SkillEntry[] }>('/skills'),
+
+  /** 前沿每日汇总（FD-1）。省略 `date` = 今天；`status:'missing'` 是合法空态（不是 404）。 */
+  getFeedDigest: (date?: string) =>
+    request<FeedDigest>(`/feeds/digest${date ? `?date=${encodeURIComponent(date)}` : ''}`),
 
   createAgent: (data: {
     name: string

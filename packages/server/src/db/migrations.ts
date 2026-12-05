@@ -1480,6 +1480,52 @@ ALTER TABLE review_parse_failures_rebuilt RENAME TO review_parse_failures`,
     ${baselineEntrySql('idx_spans_start')};
     ${baselineEntrySql('idx_spans_name')}`,
   }),
+
+  // ── 票 FD-1 · 前沿每日汇总（feed digest）──────────────────────────────
+  //
+  // 两张表分工：`feed_items` 是**条目实体**（同源 guid 唯一 ⇒ 跨天不重复收录），
+  // `feed_digests` 是**每日汇总 + 每源成败快照**（`sources_json` 保留当日每源 ok/error，
+  // 供页面顶部失败横幅读；不是派生自 items 的统计）。
+  //
+  // 时间列一律 ISO 毫秒 TEXT、**不挂 DEFAULT**（spec §4.2 ⑤-c：记录时间归写入层生成，
+  // 漏传撞 NOT NULL 当场报错）。`published_at` 非空：源无发布时间时由抓取层用抓取时刻
+  // 兜底（契约 `FeedItem.publishedAt` 是字符串，页面不需要「无日期」态）。
+  //
+  // `digest_date` 是**首次收录日**：`ON CONFLICT(source_id, guid)` 只更新标题/摘要等
+  // 内容列、不改它 ⇒ 已收录条目不会在后续日期的汇总里再出现（去重语义的落点）。
+  // `UNIQUE(source_id, guid)` 的隐式索引名以 `sqlite_autoindex_` 开头，不计入
+  // `sqlite_master` 的显式物体清单（migrations.test 的净增计数只数显式索引）。
+  {
+    name: 'feed_items table (前沿条目·同源 guid 去重)',
+    ticket: 'FD-1',
+    sql: `CREATE TABLE IF NOT EXISTS feed_items (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      source_id TEXT NOT NULL,
+      source_name TEXT NOT NULL,
+      guid TEXT NOT NULL,
+      title TEXT NOT NULL,
+      url TEXT NOT NULL,
+      summary TEXT NOT NULL,
+      published_at TEXT NOT NULL,
+      digest_date TEXT NOT NULL,
+      fetched_at TEXT NOT NULL,
+      UNIQUE(source_id, guid)
+    )`,
+  },
+  {
+    name: 'idx_feed_items_digest_date',
+    ticket: 'FD-1',
+    sql: `CREATE INDEX IF NOT EXISTS idx_feed_items_digest_date ON feed_items(digest_date)`,
+  },
+  {
+    name: 'feed_digests table (前沿每日汇总 + 每源成败快照)',
+    ticket: 'FD-1',
+    sql: `CREATE TABLE IF NOT EXISTS feed_digests (
+      date TEXT PRIMARY KEY,
+      generated_at TEXT NOT NULL,
+      sources_json TEXT NOT NULL
+    )`,
+  },
 ]
 
 /**

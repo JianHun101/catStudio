@@ -190,14 +190,14 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       expect(actual).toHaveLength(BASELINE.length)
     })
 
-    it('空库跑完整 initDb → 基线 47 件之上追加区净增 12 件，且两列索引已升成三列', () => {
+    it('空库跑完整 initDb → 基线 47 件之上追加区净增 15 件，且两列索引已升成三列', () => {
       setDb(makeFreshDb())
       initDb()
 
       const actual = dumpSchema(getDb())
       const baselineKeys = new Set(BASELINE.map((r) => `${r.type}:${r.name}`))
       const added = actual.filter((r) => !baselineKeys.has(`${r.type}:${r.name}`))
-      // 穷举清单（票 2 + 票 7 + J1 + T2 + A + T1 追加区迁移的净产出）：
+      // 穷举清单（票 2 + 票 7 + J1 + T2 + A + T1 + FD-1 追加区迁移的净产出）：
       //   - `idx_messages_session` 是**同名升级**（DROP 旧两列 + 建新三列）⇒ 物体数不变、定义变；
       //   - 票 5 的 `messages` 重建是**同名重建** ⇒ 物体数不变（形状变）；
       //   - fix-forward 条目对已齐件的库是 14 个 `IF NOT EXISTS` no-op ⇒ 零产出
@@ -206,18 +206,24 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
       //   - 票 J1 的 `human_labels` 是**新表** ⇒ +1 张表；票 T2 的 `context_decisions` /
       //     `prompt_snapshots` 是两张新表 + 一条新索引 ⇒ +3；票 A 的 `server_boots` ⇒ +1；
       //   - T1（分组两轴）净增 5 件：`session_groups` 表 + 3 条会话索引 + 1 条组名部分唯一索引；
-      //     同时 **DROP `idx_sessions_active`** ⇒ 净增 = 5 − 1 = 4。合计 8 → 12。
+      //     同时 **DROP `idx_sessions_active`** ⇒ 净增 = 5 − 1 = 4。合计 8 → 12；
+      //   - FD-1（前沿每日汇总）净增 3 件：`feed_items` / `feed_digests` 两张表 +
+      //     `idx_feed_items_digest_date` 一条显式索引（`UNIQUE(source_id, guid)` 的隐式索引
+      //     名以 `sqlite_autoindex_` 开头，不纳入本清单）。合计 12 → 15。
       // 将来往追加区加迁移**必须来改这里**——否则新物体静默出现，没人知道结构被谁改了。
       // 次序 = `dumpSchema` 的 `ORDER BY type, name`（`'index' < 'table'` ⇒ 索引段在前）
       expect(added.map((r) => `${r.type}:${r.name}`)).toEqual([
         'index:idx_context_decisions_execution',
         'index:idx_execution_logs_session_started',
         'index:idx_execution_logs_status',
+        'index:idx_feed_items_digest_date',
         'index:idx_sessions_group',
         'index:idx_sessions_live',
         'index:idx_sessions_trash',
         'index:ux_session_groups_name_live',
         'table:context_decisions',
+        'table:feed_digests',
+        'table:feed_items',
         'table:human_labels',
         'table:prompt_snapshots',
         'table:server_boots',
@@ -521,26 +527,27 @@ describe('db/migrations —— 迁移机制立闸（票 1）', () => {
     const repairEntry = MIGRATIONS.find((m) => m.name === REPAIR_NAME) as Migration
 
     /**
-     * 追加区在**齐件库**上的净增物体数（票 2 起逐票累加，T1 后 = 12）：
+     * 追加区在**齐件库**上的净增物体数（票 2 起逐票累加，T1 后 = 12，FD-1 后 = 15）：
      * `idx_context_decisions_execution` / `idx_execution_logs_session_started` /
-     * `idx_execution_logs_status` / T1 的 `idx_sessions_group` / `idx_sessions_live` /
-     * `idx_sessions_trash` / `ux_session_groups_name_live`；表：`context_decisions` /
-     * `human_labels` / `prompt_snapshots` / `server_boots` / `session_groups`。
+     * `idx_execution_logs_status` / `idx_feed_items_digest_date` / T1 的
+     * `idx_sessions_group` / `idx_sessions_live` / `idx_sessions_trash` /
+     * `ux_session_groups_name_live`；表：`context_decisions` / `feed_digests` /
+     * `feed_items` / `human_labels` / `prompt_snapshots` / `server_boots` / `session_groups`。
      * `idx_sessions_active` 被 T1 DROP ⇒ 不计入；`idx_messages_session` 是同名升级 ⇒
      * 物体数不变，票 5 的 `messages` 重建同理，票 7 的加列不是物体。
-     * 追加区的**权威清单**在「验收 1 · 空库跑完整 initDb → 净增 12 件」那条穷举用例里；
+     * 追加区的**权威清单**在「验收 1 · 空库跑完整 initDb → 净增 15 件」那条穷举用例里；
      * 这里只拿它把 ds猫 侧「齐件库 = 47 件」的旧读数换算到追加区上线后的口径。
      */
-    const APPENDED_NET_OBJECTS = 12
+    const APPENDED_NET_OBJECTS = 15
 
     /**
      * 「主库形态」夹具 = **T1 上船前**就停机的库：T1 的 5 件新物体（1 表 + 4 索引）不存在，
-     * 票 7 的 `idx_sessions_active` 仍在 ⇒ 相对基线的追加区净增 = 12 − 5 + 1 = 8。
+     * 票 7 的 `idx_sessions_active` 仍在 ⇒ 相对基线的追加区净增 = 15 − 5 + 1 = 11。
      * 为什么夹具必须停在 T1 之前：T1 的探针判「结构是否已齐」，已齐就跳过；而票 7 的
      * 索引条目会 `CREATE INDEX IF NOT EXISTS` 把 T1 刚 DROP 的旧索引重新建回来——
      * 一个「结构已新、台账被删」的虚构会留下旧索引，测出来的就不是真实老库升级路径。
      */
-    const PRE_T1_APPENDED_NET_OBJECTS = 8
+    const PRE_T1_APPENDED_NET_OBJECTS = 11
 
     /** 补建目标 = 5 表 + 9 索引，**顺序 = 建表依赖序**（FK 目标先建） */
     const EXPECTED_OBJECTS = [

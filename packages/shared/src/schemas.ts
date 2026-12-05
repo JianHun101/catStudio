@@ -112,3 +112,44 @@ export const DocumentBlockSchema = z.discriminatedUnion('type', [
 
 export type DocumentBlock = z.infer<typeof DocumentBlockSchema>
 export type DocumentBlockMeta = z.infer<typeof DocumentBlockMetaSchema>
+
+// ─── 前沿每日汇总（feed digest，票 FD-1）──────────────
+// 契约的**单一事实源**：server 路由与 web 页面都从这里的 `z.infer` 取类型。
+// `status='missing'`（今日还没生成）是合法响应，不是 404 —— 此时 `generatedAt` 为
+// `null`、`sources` / `items` 为空数组；`ready` 时 `generatedAt` 必有值。
+// `publishedAt` 由解析层归一为 ISO 8601 字符串（源没有发布时间时用抓取时刻兜底，
+// 不引入 `null` —— 契约示例是字符串，页面也不需要「无日期」这一态）。
+
+export const FeedItemSchema = z.object({
+  id: z.number().int(),
+  sourceId: z.string().min(1),
+  sourceName: z.string().min(1),
+  title: z.string(),
+  // 原链接是承重字段：只收 http(s)（zod 的 `.url()` 会放行 ftp 等协议）
+  url: z
+    .string()
+    .url()
+    .refine((v) => /^https?:\/\//i.test(v), 'url 必须是 http(s) 链接'),
+  summary: z.string(),
+  publishedAt: z.string(),
+})
+
+export const FeedSourceStatusSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  ok: z.boolean(),
+  itemCount: z.number().int().nonnegative(),
+  error: z.string().nullable(),
+})
+
+export const FeedDigestSchema = z.object({
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  status: z.enum(['ready', 'missing']),
+  generatedAt: z.string().nullable(),
+  sources: z.array(FeedSourceStatusSchema),
+  items: z.array(FeedItemSchema),
+})
+
+export type FeedItem = z.infer<typeof FeedItemSchema>
+export type FeedSourceStatus = z.infer<typeof FeedSourceStatusSchema>
+export type FeedDigest = z.infer<typeof FeedDigestSchema>
