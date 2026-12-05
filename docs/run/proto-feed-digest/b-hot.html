@@ -1,0 +1,1076 @@
+﻿<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>前沿 · B 热度头版（原型）</title>
+    <!--
+      B 方案升级版：头条不再由人挑，改由「外部热度」排序。
+      示例数据，非真实抓取。一次性原型，定稿即删。
+    -->
+    <style>
+      :root {
+        --bg-paper: #fbf8f2;
+        --bg-menu: #e5d9c8;
+        --bg-surface: #ffffff;
+        --bg-sunk: #f4eee4;
+        --line: rgba(60, 48, 40, 0.09);
+        --line-strong: rgba(60, 48, 40, 0.16);
+        --border: #e0d6c7;
+        --text: #3c3028;
+        --text-2: #6b5c4a;
+        --text-3: #8d7c68;
+        --accent: #c89060;
+        --accent-text: #87572f;
+        --accent-soft: rgba(180, 130, 80, 0.12);
+        --green: #5a8f6e;
+        --red: #c04456;
+        --amber: #b8823a;
+        --font-sans: 'Inter', -apple-system, 'Segoe UI', 'Noto Sans SC', sans-serif;
+        --font-serif: 'Songti SC', 'Noto Serif SC', Georgia, serif;
+        --font-mono: 'JetBrains Mono', Consolas, monospace;
+        --shadow: 0 1px 2px rgba(60, 48, 40, 0.05);
+      }
+      * {
+        box-sizing: border-box;
+      }
+      html,
+      body {
+        margin: 0;
+        height: 100%;
+      }
+      body {
+        background: var(--bg-paper);
+        color: var(--text);
+        font-family: var(--font-sans);
+        -webkit-font-smoothing: antialiased;
+        font-size: 14px;
+        line-height: 1.55;
+      }
+      a {
+        color: inherit;
+        text-decoration: none;
+      }
+      button {
+        font-family: inherit;
+        cursor: pointer;
+      }
+
+      .app {
+        display: flex;
+        min-height: 100vh;
+      }
+      .rail {
+        flex: none;
+        width: 52px;
+        background: var(--bg-menu);
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        padding: 10px 0 12px;
+        gap: 6px;
+        position: sticky;
+        top: 0;
+        height: 100vh;
+      }
+      .rail-logo {
+        width: 34px;
+        height: 34px;
+        border-radius: 10px;
+        display: grid;
+        place-items: center;
+        margin-bottom: 10px;
+        background: var(--accent);
+        font-size: 18px;
+      }
+      .rail-btn {
+        width: 36px;
+        height: 36px;
+        border: 0;
+        border-radius: 9px;
+        background: transparent;
+        color: var(--text-3);
+        font-size: 16px;
+        display: grid;
+        place-items: center;
+      }
+      .rail-btn:hover {
+        background: rgba(60, 48, 40, 0.07);
+      }
+      .rail-btn.on {
+        background: var(--accent-soft);
+        color: var(--accent-text);
+      }
+      .rail-sp {
+        flex: 1;
+      }
+
+      main {
+        flex: 1;
+        min-width: 0;
+        padding: 26px 40px 60px;
+      }
+
+      /* ── 页头 ── */
+      .top {
+        display: flex;
+        align-items: flex-end;
+        gap: 18px;
+      }
+      .kicker {
+        font-size: 10px;
+        letter-spacing: 0.16em;
+        color: var(--text-3);
+        text-transform: uppercase;
+        margin-bottom: 2px;
+      }
+      h1 {
+        font-family: var(--font-serif);
+        font-size: 34px;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+        margin: 0;
+        line-height: 1.1;
+      }
+      .sub {
+        color: var(--text-2);
+        font-size: 13px;
+        margin-top: 6px;
+      }
+      .top-actions {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .date-nav {
+        display: flex;
+        align-items: center;
+        gap: 2px;
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        border-radius: 9px;
+        padding: 2px;
+      }
+      .date-nav button {
+        border: 0;
+        background: transparent;
+        color: var(--text-2);
+        width: 26px;
+        height: 28px;
+        border-radius: 6px;
+        font-size: 14px;
+      }
+      .date-nav button:hover {
+        background: var(--bg-sunk);
+      }
+      .date-nav .cur {
+        padding: 0 10px;
+        font-size: 12.5px;
+        font-weight: 600;
+        white-space: nowrap;
+      }
+      .date-nav .cur small {
+        color: var(--text-3);
+        font-weight: 400;
+        margin-left: 5px;
+      }
+      .btn {
+        border: 1px solid var(--border);
+        background: var(--bg-surface);
+        color: var(--text-2);
+        border-radius: 8px;
+        padding: 7px 12px;
+        font-size: 12.5px;
+        box-shadow: var(--shadow);
+      }
+      .btn:hover {
+        background: var(--bg-sunk);
+      }
+      .btn.primary {
+        background: var(--accent);
+        border-color: transparent;
+        color: #fff;
+        font-weight: 600;
+      }
+      .btn.primary:hover {
+        filter: brightness(0.96);
+      }
+
+      /* ── 状态条 ── */
+      .status {
+        margin-top: 16px;
+        display: flex;
+        align-items: stretch;
+        gap: 0;
+        border: 1px solid var(--border);
+        border-radius: 10px;
+        background: var(--bg-surface);
+        overflow: hidden;
+      }
+      .status-cell {
+        padding: 9px 14px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 12px;
+        color: var(--text-2);
+        border-right: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      .status-cell:last-child {
+        border-right: 0;
+        margin-left: auto;
+      }
+      .dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        flex: none;
+      }
+      .dot.ok {
+        background: var(--green);
+      }
+      .dot.warn {
+        background: var(--amber);
+      }
+      .dot.bad {
+        background: var(--red);
+      }
+      .dot.run {
+        background: var(--accent);
+        animation: pulse 1.4s infinite;
+      }
+      @keyframes pulse {
+        50% {
+          opacity: 0.3;
+        }
+      }
+      .status-cell b {
+        color: var(--text);
+        font-weight: 600;
+      }
+      .status-cell .sep {
+        color: var(--line-strong);
+      }
+
+      /* ── 头条 ── */
+      .hero {
+        margin-top: 22px;
+        display: grid;
+        grid-template-columns: 1fr 300px;
+        gap: 34px;
+        padding-bottom: 22px;
+        border-bottom: 1px solid var(--line-strong);
+      }
+      .hero-main {
+        min-width: 0;
+      }
+      .badge-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .src {
+        font-size: 11.5px;
+        color: var(--text-3);
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+      .src b {
+        color: var(--text-2);
+        font-weight: 500;
+      }
+      .rank {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--accent-text);
+        background: var(--accent-soft);
+        border-radius: 4px;
+        padding: 1px 6px;
+        font-weight: 600;
+      }
+      .hero h2 {
+        font-family: var(--font-serif);
+        font-size: 30px;
+        line-height: 1.22;
+        margin: 10px 0 0;
+        font-weight: 700;
+        letter-spacing: -0.01em;
+      }
+      .hero h2 a:hover {
+        color: var(--accent-text);
+      }
+      .hero .lede {
+        color: var(--text-2);
+        font-size: 14.5px;
+        margin: 10px 0 0;
+        max-width: 62ch;
+      }
+      .abs {
+        margin-top: 12px;
+        padding-left: 11px;
+        border-left: 2px solid var(--accent-soft);
+        color: var(--text-2);
+        font-size: 13px;
+        max-width: 66ch;
+      }
+      .abs-label {
+        font-size: 10px;
+        letter-spacing: 0.08em;
+        color: var(--text-3);
+        text-transform: uppercase;
+        display: block;
+        margin-bottom: 3px;
+      }
+      .abs-label b {
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+      .hero-foot {
+        margin-top: 14px;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        font-size: 12px;
+        color: var(--text-3);
+      }
+      .hero-foot a {
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+      .hero-foot a:hover {
+        text-decoration: underline;
+      }
+
+      /* 头条区第 2、3 名 */
+      .hero-sub {
+        margin-top: 18px;
+        padding-top: 16px;
+        border-top: 1px dashed var(--line-strong);
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 22px;
+      }
+      .hero-sub article {
+        min-width: 0;
+      }
+      .hero-sub h3 {
+        font-family: var(--font-serif);
+        font-size: 18px;
+        line-height: 1.3;
+        margin: 7px 0 0;
+        font-weight: 700;
+      }
+      .hero-sub h3 a:hover {
+        color: var(--accent-text);
+      }
+      .hero-sub .sum {
+        font-size: 12.5px;
+        color: var(--text-2);
+        margin-top: 5px;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .hero-sub .foot {
+        margin-top: 7px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--text-3);
+      }
+      .hero-sub .foot a {
+        margin-left: auto;
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+
+      /* ── 热度徽章 ── */
+      .heat {
+        display: inline-flex;
+        align-items: center;
+        gap: 4px;
+        font-size: 11.5px;
+        font-weight: 600;
+        border-radius: 5px;
+        padding: 2px 7px;
+        white-space: nowrap;
+        font-variant-numeric: tabular-nums;
+      }
+      .heat.hn {
+        background: rgba(232, 120, 40, 0.13);
+        color: #a8541c;
+      }
+      .heat.gh {
+        background: rgba(70, 80, 100, 0.1);
+        color: #4b5568;
+      }
+      .heat.hf {
+        background: rgba(40, 140, 150, 0.12);
+        color: #1e6f77;
+      }
+      .heat.none {
+        background: transparent;
+        color: var(--text-3);
+        font-weight: 400;
+        border: 1px dashed var(--border);
+        padding: 1px 6px;
+      }
+      .heat-dim {
+        font-weight: 400;
+        opacity: 0.75;
+      }
+
+      /* ── 侧栏数字 ── */
+      .side h3 {
+        font-size: 11px;
+        letter-spacing: 0.1em;
+        text-transform: uppercase;
+        color: var(--text-3);
+        margin: 0 0 10px;
+        font-weight: 600;
+      }
+      .stat {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        padding: 7px 0;
+        border-bottom: 1px solid var(--line);
+        font-size: 12.5px;
+        color: var(--text-2);
+      }
+      .stat b {
+        font-family: var(--font-mono);
+        font-size: 15px;
+        color: var(--text);
+      }
+      .stat b small {
+        font-size: 11px;
+        color: var(--text-3);
+        font-weight: 400;
+      }
+      .note {
+        margin-top: 14px;
+        background: var(--bg-sunk);
+        border-radius: 8px;
+        padding: 10px 12px;
+        font-size: 11.5px;
+        color: var(--text-2);
+        line-height: 1.6;
+      }
+      .note b {
+        color: var(--text);
+      }
+      .note.warn {
+        background: rgba(184, 130, 58, 0.09);
+      }
+      .note.bad {
+        background: rgba(192, 68, 86, 0.07);
+      }
+
+      /* ── 主体双栏 ── */
+      .body-grid {
+        margin-top: 24px;
+        display: grid;
+        grid-template-columns: 1fr 300px;
+        gap: 34px;
+      }
+      .col-head {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        margin-bottom: 14px;
+      }
+      .col-head h2 {
+        font-size: 13px;
+        font-weight: 700;
+        margin: 0;
+        letter-spacing: 0.02em;
+      }
+      .col-head span {
+        font-size: 11.5px;
+        color: var(--text-3);
+      }
+      .col-head .rule {
+        flex: 1;
+        height: 1px;
+        background: var(--line);
+      }
+
+      .cards {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 1px;
+        background: var(--line);
+        border: 1px solid var(--line);
+        border-radius: 10px;
+        overflow: hidden;
+      }
+      .card {
+        background: var(--bg-surface);
+        padding: 14px 15px 12px;
+        display: flex;
+        flex-direction: column;
+        min-height: 132px;
+      }
+      .card:hover {
+        background: #fffdf9;
+      }
+      .card .row1 {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        flex-wrap: wrap;
+      }
+      .card h3 {
+        font-family: var(--font-serif);
+        font-size: 16.5px;
+        line-height: 1.32;
+        margin: 7px 0 0;
+        font-weight: 700;
+      }
+      .card h3 a:hover {
+        color: var(--accent-text);
+      }
+      .card .sum {
+        font-size: 12.5px;
+        color: var(--text-2);
+        margin-top: 6px;
+        display: -webkit-box;
+        -webkit-line-clamp: 2;
+        -webkit-box-orient: vertical;
+        overflow: hidden;
+      }
+      .card .foot {
+        margin-top: auto;
+        padding-top: 9px;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--text-3);
+      }
+      .card .foot a {
+        margin-left: auto;
+        color: var(--accent-text);
+        font-weight: 600;
+      }
+
+      /* ── 其余条目 ── */
+      .rest {
+        margin-top: 26px;
+      }
+      .srcgroup {
+        margin-bottom: 16px;
+      }
+      .srcgroup-head {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        margin-bottom: 6px;
+        font-size: 11.5px;
+        color: var(--text-3);
+      }
+      .srcgroup-head b {
+        color: var(--text-2);
+        font-weight: 600;
+        font-size: 12px;
+      }
+      .srcgroup-head .n {
+        font-family: var(--font-mono);
+        font-size: 10.5px;
+        background: var(--bg-sunk);
+        border-radius: 4px;
+        padding: 0 5px;
+      }
+      .li {
+        display: flex;
+        align-items: baseline;
+        gap: 10px;
+        padding: 6px 8px;
+        border-radius: 6px;
+        font-size: 13px;
+      }
+      .li:hover {
+        background: var(--bg-sunk);
+      }
+      .li .t {
+        color: var(--text);
+      }
+      .li .t:hover {
+        color: var(--accent-text);
+      }
+      .li .meta {
+        margin-left: auto;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex: none;
+      }
+      .li .time {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--text-3);
+      }
+      .li .no-sum {
+        font-size: 10.5px;
+        color: var(--text-3);
+        border: 1px dashed var(--border);
+        border-radius: 3px;
+        padding: 0 4px;
+      }
+
+      /* ── 源健康表 ── */
+      .srcs {
+        margin-top: 4px;
+      }
+      .srcrow {
+        display: grid;
+        grid-template-columns: 10px 1fr auto;
+        gap: 7px;
+        align-items: center;
+        padding: 5px 0;
+        border-bottom: 1px solid var(--line);
+        font-size: 11.5px;
+      }
+      .srcrow:last-child {
+        border-bottom: 0;
+      }
+      .srcrow .nm {
+        color: var(--text-2);
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .srcrow .ct {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--text-3);
+      }
+      .srcrow .ct b {
+        color: var(--text-2);
+      }
+      .netlegend {
+        margin-top: 10px;
+        font-size: 11px;
+        color: var(--text-3);
+        line-height: 1.7;
+      }
+      .netlegend i {
+        font-style: normal;
+        font-weight: 600;
+      }
+
+      /* ── 排序说明 ── */
+      .how {
+        margin-top: 18px;
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        padding: 11px 13px;
+        background: var(--bg-surface);
+      }
+      .how h3 {
+        margin: 0 0 7px;
+        font-size: 11px;
+        letter-spacing: 0.08em;
+        text-transform: uppercase;
+        color: var(--text-3);
+      }
+      .how ol {
+        margin: 0;
+        padding-left: 16px;
+        font-size: 11.5px;
+        color: var(--text-2);
+        line-height: 1.75;
+      }
+      .how li b {
+        color: var(--text);
+      }
+      .how .foot {
+        margin-top: 8px;
+        font-size: 11px;
+        color: var(--text-3);
+        border-top: 1px dashed var(--line-strong);
+        padding-top: 7px;
+      }
+
+      /* ── 页脚 ── */
+      .pagefoot {
+        margin-top: 34px;
+        padding-top: 14px;
+        border-top: 1px solid var(--line);
+        display: flex;
+        gap: 18px;
+        font-size: 11.5px;
+        color: var(--text-3);
+      }
+      .pagefoot .sp {
+        flex: 1;
+      }
+      .proto-note {
+        margin: 0 0 18px;
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        font-size: 11px;
+        color: var(--text-3);
+        border: 1px dashed var(--border);
+        border-radius: 20px;
+        padding: 3px 10px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="app">
+      <nav class="rail">
+        <div class="rail-logo">🐾</div>
+        <button class="rail-btn" title="会话">💬</button>
+        <button class="rail-btn" title="设置">⚙</button>
+        <button class="rail-btn" title="评估">📊</button>
+        <button class="rail-btn on" title="前沿">📰</button>
+        <div class="rail-sp"></div>
+        <button class="rail-btn" title="主题">◐</button>
+      </nav>
+
+      <main>
+        <div class="proto-note">原型 · 示例数据 · 非真实抓取 · B 热度头版</div>
+
+        <!-- ═══ 页头 ═══ -->
+        <div class="top">
+          <div>
+            <div class="kicker">Frontier / Daily Digest</div>
+            <h1>前沿</h1>
+            <div class="sub">每天后台跑一次 · 摘要由本地模型生成 · 每条都带原链接</div>
+          </div>
+          <div class="top-actions">
+            <div class="date-nav">
+              <button title="前一天">‹</button>
+              <span class="cur">12 月 5 日 · 周五<small>今天</small></span>
+              <button title="后一天" disabled style="opacity: 0.3">›</button>
+            </div>
+            <button class="btn">近 60 天</button>
+            <button class="btn primary">重新拉取</button>
+          </div>
+        </div>
+
+        <!-- ═══ 状态条 ═══ -->
+        <div class="status">
+          <div class="status-cell">
+            <span class="dot ok"></span>
+            <span>今日汇总 <b>02:31</b> 完成</span>
+            <span class="sep">·</span>
+            <span>用时 <b>4m12s</b></span>
+          </div>
+          <div class="status-cell">
+            <span class="dot ok"></span>
+            <span>摘要 <b>87 / 87</b></span>
+            <span class="sep">·</span>
+            <span>本地 <b>qwen3.5:9b</b></span>
+          </div>
+          <div class="status-cell">
+            <span class="dot warn"></span>
+            <span>网络：直连 <b>5</b> · 走镜像 <b>1</b> · 失败 <b>1</b></span>
+          </div>
+          <div class="status-cell">
+            <span>排序：外部热度 <b>23 条</b> + 来源权重 <b>64 条</b></span>
+          </div>
+        </div>
+
+        <!-- ═══ 头条 ═══ -->
+        <section class="hero">
+          <div class="hero-main">
+            <div class="badge-row">
+              <span class="rank">01</span>
+              <span class="src"><b>OpenAI News</b> · 12-04 23:10</span>
+              <span class="heat hn">🔥 HN 1580 <span class="heat-dim">· 1056 评论</span></span>
+            </div>
+            <h2><a href="#">GPT-6 is here: native multimodality, 2M context</a></h2>
+            <p class="lede">
+              官方发布 GPT-6，主打原生多模态与 200 万 token 上下文；技术报告、系统卡与 API
+              定价页同步更新。
+            </p>
+            <div class="abs">
+              <span class="abs-label">本地摘要 · <b>qwen3.5:9b</b> · 由原文改写，非原文照搬</span>
+              模型在视觉基准 MMMU-Pro 上相较 GPT-5.5 提升 11 个百分点；上下文扩到 200 万
+              token，但超过 50 万后单位成本翻倍。API 价格未变，新增批量档。
+            </div>
+            <div class="hero-foot">
+              <a href="#">读原文 ↗</a>
+              <span>·</span>
+              <span>HN 讨论 1056 条</span>
+              <span>·</span>
+              <span>抓取于 02:28</span>
+            </div>
+
+            <div class="hero-sub">
+              <article>
+                <div class="badge-row">
+                  <span class="rank">02</span>
+                  <span class="src">MIT TR · AI</span>
+                  <span class="heat hn">🔥 HN 486 <span class="heat-dim">· 210 评论</span></span>
+                </div>
+                <h3><a href="#">Gemini 4 Technical Report</a></h3>
+                <div class="sum">
+                  多模态基准、长上下文与工具调用的分项结果，首次公开推理成本曲线。
+                </div>
+                <div class="foot"><span>12-04 16:30</span><a href="#">原文 ↗</a></div>
+              </article>
+
+              <article>
+                <div class="badge-row">
+                  <span class="rank">03</span>
+                  <span class="src">arXiv cs.CL</span>
+                  <span class="heat hf">♥ HF 1240</span>
+                </div>
+                <h3><a href="#">Qwen4-VL: Open Weights for Long-Video Grounding</a></h3>
+                <div class="sum">
+                  开放权重模型，报告长视频时序定位与片段检索；同时放出 20 段真实监控视频的评测集。
+                </div>
+                <div class="foot"><span>12-04 18:02</span><a href="#">原文 ↗</a></div>
+              </article>
+            </div>
+          </div>
+
+          <aside class="side">
+            <h3>今日数字</h3>
+            <div class="stat"><span>收录条目</span><b>87</b></div>
+            <div class="stat">
+              <span>有外部热度</span><b>23 <small>/ 87</small></b>
+            </div>
+            <div class="stat">
+              <span>源成功</span><b>5 <small>/ 6</small></b>
+            </div>
+            <div class="stat">
+              <span>摘要生成</span><b>87 <small>条</small></b>
+            </div>
+            <div class="stat"><span>摘要耗时</span><b>3m40s</b></div>
+            <div class="note">
+              <b>摘要不是源数据原文。</b>由本机
+              <b>qwen3.5:9b</b> 读标题与源描述后重写并译成中文，标注「本地摘要」。原文链接始终可点，
+              摘要只用来快速判断要不要读。
+            </div>
+          </aside>
+        </section>
+
+        <!-- ═══ 主体 ═══ -->
+        <div class="body-grid">
+          <div>
+            <div class="col-head">
+              <h2>值得看</h2>
+              <span>热度 4–10 名 · 有外部信号优先</span>
+              <span class="rule"></span>
+            </div>
+
+            <div class="cards">
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">04</span>
+                  <span class="src">GitHub · huggingface/transformers</span>
+                  <span class="heat gh">⭐ 12.4k</span>
+                </div>
+                <h3><a href="#">transformers v5.0: 统一视觉与文本管线</a></h3>
+                <div class="sum">
+                  新版把图像与文本预处理收进同一套 pipeline，旧版自定义 processor 需要迁移。
+                </div>
+                <div class="foot"><span>12-04 14:05</span><a href="#">原文 ↗</a></div>
+              </article>
+
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">05</span>
+                  <span class="src">量子位</span>
+                  <span class="heat none">无外部热度 · 按来源权重</span>
+                </div>
+                <h3><a href="#">视觉榜单第一名，为什么在你的业务里可能排不进前三</a></h3>
+                <div class="sum">
+                  拆解三个常见错配：任务形态、评测集分布、推理成本；附一份自建小评测集的步骤。
+                </div>
+                <div class="foot"><span>12-04 15:22</span><a href="#">原文 ↗</a></div>
+              </article>
+
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">06</span>
+                  <span class="src">The Verge · AI</span>
+                  <span class="heat hn">🔥 HN 142 <span class="heat-dim">· 63 评论</span></span>
+                </div>
+                <h3><a href="#">The AI browser wars are now about memory, not models</a></h3>
+                <div class="sum">
+                  浏览器厂商把竞争点从模型能力转向会话记忆与跨页上下文，隐私边界仍未解。
+                </div>
+                <div class="foot"><span>12-04 09:14</span><a href="#">原文 ↗</a></div>
+              </article>
+
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">07</span>
+                  <span class="src">arXiv cs.CL</span>
+                  <span class="heat none">无外部热度 · 按来源权重</span>
+                </div>
+                <h3><a href="#">Molmo3: Grounded Video Understanding at Open Weights</a></h3>
+                <div class="sum">
+                  开源权重与训练数据说明一并发布，用时空证据核验任务替代综合分，强调可复核。
+                </div>
+                <div class="foot"><span>12-04 08:50</span><a href="#">原文 ↗</a></div>
+              </article>
+            </div>
+
+            <!-- 其余条目 -->
+            <section class="rest">
+              <div class="col-head">
+                <h2>其余补充</h2>
+                <span>按来源分组 · 按时间倒序 · 防止漏掉</span>
+                <span class="rule"></span>
+              </div>
+
+              <div class="srcgroup">
+                <div class="srcgroup-head">
+                  <span class="dot ok"></span><b>arXiv cs.CL</b>
+                  <span class="n">18 条</span>
+                  <span>· 直连</span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">Sparse Attention Revisited: What Actually Saves Memory</a
+                  ><span class="meta"><span class="time">07:12</span></span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#"
+                    >A Small Eval Set Beats a Large Benchmark for Vision Selection</a
+                  ><span class="meta"><span class="time">06:40</span></span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">Tool-Use Traces as a Supervision Signal</a
+                  ><span class="meta"><span class="time">05:58</span></span>
+                </div>
+              </div>
+
+              <div class="srcgroup">
+                <div class="srcgroup-head">
+                  <span class="dot ok"></span><b>量子位</b>
+                  <span class="n">10 条</span>
+                  <span>· 直连</span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">Agent 评测正在从「能不能做」转向「做完对不对」</a
+                  ><span class="meta"><span class="time">11:05</span></span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">开源视觉模型为什么总在中文 OCR 上掉分</a
+                  ><span class="meta"><span class="time">09:30</span></span>
+                </div>
+              </div>
+
+              <div class="srcgroup">
+                <div class="srcgroup-head">
+                  <span class="dot warn"></span><b>Hugging Face Blog</b>
+                  <span class="n">12 条</span>
+                  <span>· 走 hf-mirror 镜像</span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">SmolVLM2: 手机端视觉模型的新基线</a
+                  ><span class="meta"
+                    ><span class="heat hf">♥ 890</span><span class="time">12:20</span></span
+                  >
+                </div>
+                <div class="li">
+                  <a class="t" href="#">Datasets 3.0 迁移指南</a
+                  ><span class="meta"><span class="time">10:02</span></span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">safetensors 加载性能再优化</a
+                  ><span class="meta"
+                    ><span class="no-sum">无摘要</span><span class="time">08:44</span></span
+                  >
+                </div>
+              </div>
+
+              <div class="srcgroup">
+                <div class="srcgroup-head">
+                  <span class="dot bad"></span><b>Google DeepMind</b>
+                  <span class="n">0 条</span>
+                  <span>· 本次超时</span>
+                </div>
+                <div class="li" style="color: var(--red); font-size: 12.5px">
+                  直连超时 12s，本日无条目；不计入失败源统计之外的其它影响。
+                  <span class="meta"
+                    ><button class="btn" style="padding: 3px 9px; font-size: 11.5px">
+                      重试此源
+                    </button></span
+                  >
+                </div>
+              </div>
+            </section>
+          </div>
+
+          <!-- 右栏 -->
+          <aside class="side" style="padding-top: 4px">
+            <h3>源状态</h3>
+            <div class="srcs">
+              <div class="srcrow">
+                <span class="dot ok"></span><span class="nm">OpenAI News</span
+                ><span class="ct"><b>12</b> · 5🔥</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot ok"></span><span class="nm">arXiv cs.CL</span
+                ><span class="ct"><b>18</b> · 0🔥</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot ok"></span><span class="nm">量子位</span
+                ><span class="ct"><b>10</b> · 0🔥</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot ok"></span><span class="nm">The Verge · AI</span
+                ><span class="ct"><b>10</b> · 3🔥</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot ok"></span><span class="nm">MIT TR · AI</span
+                ><span class="ct"><b>10</b> · 2🔥</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot warn"></span><span class="nm">Hugging Face Blog</span
+                ><span class="ct"><b>12</b> · 走镜像</span>
+              </div>
+              <div class="srcrow">
+                <span class="dot bad"></span><span class="nm">Google DeepMind</span
+                ><span class="ct">超时</span>
+              </div>
+            </div>
+
+            <div class="netlegend">
+              <i>直连</i> = 无需代理即达 · <i>走镜像</i> = 主站不通，自动换 hf-mirror ·
+              <i>失败</i> = 本日放弃，页面留痕，可手动重试
+            </div>
+
+            <div class="how">
+              <h3>排序怎么来的</h3>
+              <ol>
+                <li>
+                  <b>有外部热度</b>的条目按热度分排序（HN 分数、GitHub stars、HF likes 归一后相加）
+                </li>
+                <li><b>没有热度</b>的按「来源权重 × 新鲜度」排序，页面上标明是这一轨</li>
+                <li><b>不用模型打分</b>——模型只做摘要，不决定谁重要</li>
+              </ol>
+              <div class="foot">每条的排序依据都写在卡片上，可复核。</div>
+            </div>
+
+            <div class="note warn" style="margin-top: 14px">
+              <b>网络不是全有全无。</b>今天直连能到 5 个源，Hugging Face 要换镜像， Reddit
+              直连不通（本日未启用），DeepMind 本次超时。所以是逐源判定，不是一刀切开关。
+            </div>
+          </aside>
+        </div>
+
+        <div class="pagefoot">
+          <span>保留 60 天（默认视图窗口，数据不自动删）</span>
+          <span class="sp"></span>
+          <span>后台任务：启动后 60s 检查当天是否已生成，未生成则在后台跑，不阻塞启动</span>
+        </div>
+      </main>
+    </div>
+  </body>
+</html>
