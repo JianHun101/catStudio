@@ -1,5 +1,8 @@
 import type {
   ExecutionMeta,
+  FeedDigest,
+  FeedDigestDates,
+  FeedSummaryRetryResult,
   Message,
   SessionConfig,
   SessionGroup as SharedSessionGroup,
@@ -693,6 +696,27 @@ export const api = {
 
   /** 技能清单（斜杠命令补全数据源；CLI 原生消费 skill，本端点只喂下拉不做注入） */
   getSkills: () => request<{ ok: boolean; skills: SkillEntry[] }>('/skills'),
+
+  /** 前沿每日汇总（FD-1）。省略 `date` = 今天；`status:'missing'` 是合法空态（不是 404）。 */
+  getFeedDigest: (date?: string) =>
+    request<FeedDigest>(`/feeds/digest${date ? `?date=${encodeURIComponent(date)}` : ''}`),
+
+  /** 可用日期列表（FD-2）：只列 ready 汇总，`days` 默认 60（1–365） */
+  getFeedDigests: (days = 60) =>
+    request<FeedDigestDates>(`/feeds/digests?days=${encodeURIComponent(String(days))}`),
+
+  /** 补摘要（FD-2）：只补该日 pending/failed，不重抓源；返回本次新入队条数 */
+  retryFeedSummaries: (date: string) =>
+    request<FeedSummaryRetryResult>(`/feeds/digest/${encodeURIComponent(date)}/summary-retry`, {
+      method: 'POST',
+    }),
+
+  /** 手动重拉（FD-2）：`sourceId` 给了 = 只重抓该源；不给 = 整轮重跑。202 立即返回 */
+  refreshFeedDigest: (opts: { sourceId?: string; date?: string } = {}) =>
+    request<{ accepted: boolean; date: string; sourceId: string | null }>('/feeds/digest/refresh', {
+      method: 'POST',
+      body: JSON.stringify(opts),
+    }),
 
   createAgent: (data: {
     name: string

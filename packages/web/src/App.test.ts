@@ -38,7 +38,7 @@ describe('App.vue 设置入口（全局位置）', () => {
     expect(appSource).toContain('@click="openSettings()"')
     expect(appSource).toContain('title="设置"')
     expect(appSource).toContain('aria-label="设置"')
-    // 全屏页与三栏布局互斥：app-layout 用 v-show 保活（切回零重建），三个全屏页
+    // 全屏页与三栏布局互斥：app-layout 用 v-show 保活（切回零重建），四个全屏页
     // 走同一条 v-if/v-else-if 链。判据绑 `anyOverlayOpen` 单源——逐个列布尔的话
     // 加第四个 view 时这里仍是绿的（漏改不报错），正是复述面分叉的老形态。
     expect(appSource).toMatch(/<div v-show="!anyOverlayOpen" class="app-layout"/)
@@ -78,6 +78,38 @@ describe('App.vue 评估中心入口（E4-B 全局位置）', () => {
     expect(railStart).toBeGreaterThan(-1)
     expect(evalIdx).toBeGreaterThan(railStart)
     expect(settingsIdx).toBeGreaterThan(evalIdx)
+  })
+})
+
+describe('App.vue 前沿入口（FD-1）', () => {
+  it('view 切换状态：showFeeds 默认关闭，FeedsView v-else-if 挂载', () => {
+    expect(appSource).toContain('const showFeeds = ref(false)')
+    expect(appSource).toContain(`<FeedsView v-else-if="showFeeds" />`)
+    expect(appSource).toContain("import FeedsView from './views/FeedsView.vue'")
+  })
+
+  it('入口在同一图标轨道内、评估之后设置之前，文案「前沿」', () => {
+    expect(appSource).toContain('title="前沿"')
+    expect(appSource).toContain('aria-label="前沿"')
+    expect(appSource).toContain('@click="openFeeds()"')
+
+    const railStart = appSource.indexOf('class="app-rail"')
+    const evalIdx = appSource.indexOf('title="评估中心"')
+    const feedsIdx = appSource.indexOf('title="前沿"')
+    const settingsIdx = appSource.indexOf('title="设置"')
+    expect(railStart).toBeGreaterThan(-1)
+    expect(evalIdx).toBeGreaterThan(railStart)
+    expect(feedsIdx).toBeGreaterThan(evalIdx)
+    expect(settingsIdx).toBeGreaterThan(feedsIdx)
+  })
+
+  it('openFeeds 幂等，且开它时关掉另外三个全屏页与回收站', () => {
+    const body = appSource.match(/function openFeeds\(\)[\s\S]*?\n\}/)
+    expect(body, '未找到 openFeeds').toBeTruthy()
+    expect(body![0]).toContain('if (showFeeds.value) return')
+    for (const o of ['showSettings', 'showEval', 'showTrace', 'showTrash']) {
+      expect(body![0], `openFeeds 未关 ${o}`).toContain(`${o}.value = false`)
+    }
   })
 })
 
@@ -149,7 +181,7 @@ describe('App.vue 布局骨架（T1：52px 轨道 + 会话栏 + 主区 + 右栏�
     expect(appSource).toContain('<div class="rail-sp"></div>')
   })
 
-  it('三个全屏 view 互斥且底层布局保活（T2 的追踪页并入同一条 v-else-if 链）', () => {
+  it('四个全屏 view 互斥且底层布局保活（T2 的追踪页、FD-1 的前沿并入同一条 v-else-if 链）', () => {
     // 互斥：后开的那个把前面两个关掉（openTrace 显式清另外两个）
     expect(appSource).toMatch(/function openTrace[\s\S]*?showSettings\.value = false/)
     expect(appSource).toMatch(/function openTrace[\s\S]*?showEval\.value = false/)
@@ -158,7 +190,7 @@ describe('App.vue 布局骨架（T1：52px 轨道 + 会话栏 + 主区 + 右栏�
     expect(appSource).toContain('const anyOverlayOpen = computed(')
     expect(appSource).toContain('v-show="!anyOverlayOpen"')
     expect(appSource).toMatch(
-      /anyOverlayOpen = computed\(\s*\(\) => showSettings\.value \|\| showEval\.value \|\| showTrace\.value/
+      /anyOverlayOpen = computed\(\s*\(\) => showSettings\.value \|\| showEval\.value \|\| showFeeds\.value \|\| showTrace\.value/
     )
   })
 
@@ -201,13 +233,13 @@ describe('App.vue T4 全局轨道统一（票面 ui-redesign T4）', () => {
     expect(main![0]).toContain('min-width: 0')
   })
 
-  it('激活态单源：currentView 五值派生（T4 增加 trash），四个按钮各挂 .on + aria-current', () => {
+  it('激活态单源：currentView 六值派生（T4 增加 trash，FD-1 增加 feeds），五个按钮各挂 .on + aria-current', () => {
     expect(appSource).toMatch(
-      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'settings' \| 'trash'>\(/
+      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'feeds' \| 'settings' \| 'trash'>\(/
     )
     // 硬编码激活态已退役——留着它，打开设置页时 💬 仍是亮的
     expect(appSource).not.toContain('class="rail-btn on"')
-    for (const v of ['chat', 'trace', 'eval', 'settings']) {
+    for (const v of ['chat', 'trace', 'eval', 'feeds', 'settings']) {
       expect(appSource, v).toContain(`:class="{ on: currentView === '${v}' }"`)
       expect(appSource, v).toContain(`:aria-current="currentView === '${v}' ? 'page' : undefined"`)
     }
@@ -215,8 +247,9 @@ describe('App.vue T4 全局轨道统一（票面 ui-redesign T4）', () => {
 
   it('互斥开关联：openSettings/openEval 各关另两个，且幂等（点当前视图无操作）', () => {
     const cases: Array<[string, string, string[]]> = [
-      ['openSettings', 'showSettings', ['showEval', 'showTrace']],
-      ['openEval', 'showEval', ['showSettings', 'showTrace']],
+      ['openSettings', 'showSettings', ['showEval', 'showFeeds', 'showTrace']],
+      ['openEval', 'showEval', ['showSettings', 'showFeeds', 'showTrace']],
+      ['openFeeds', 'showFeeds', ['showSettings', 'showEval', 'showTrace']],
     ]
     for (const [fn, self, others] of cases) {
       const body = appSource.match(new RegExp(`function ${fn}\\(\\)[\\s\\S]*?\\n\\}`))
@@ -227,13 +260,13 @@ describe('App.vue T4 全局轨道统一（票面 ui-redesign T4）', () => {
     // 💬 = 关掉全部覆盖层——✕ 退役后这是唯一的返回手段
     const chat = appSource.match(/function openChat\(\)[\s\S]*?\n\}/)
     expect(chat, '未找到 openChat').toBeTruthy()
-    for (const o of ['showSettings', 'showEval', 'showTrace']) {
+    for (const o of ['showSettings', 'showEval', 'showFeeds', 'showTrace']) {
       expect(chat![0], `openChat 未关 ${o}`).toContain(`${o}.value = false`)
     }
   })
 
-  it('三个全屏覆盖层不再自带关闭按钮（回收站「返回聊天」不算覆盖层关闭）', () => {
-    // 三个全屏页的 ✕ 与各自 SFC 里的 `close` emit 同批退役；T4 的 TrashView
+  it('四个全屏覆盖层不再自带关闭按钮（回收站「返回聊天」不算覆盖层关闭）', () => {
+    // 四个全屏页的 ✕ 与各自 SFC 里的 `close` emit 同批退役；T4 的 TrashView
     // 是中心区视图，它的 @close（返回聊天）是合法入口，不在此列。
     expect(appSource).not.toMatch(/<(SettingsView|EvaluationView|TraceView)[^>]*@close/)
     expect(appSource).toContain('@close="closeTrash"')
@@ -264,28 +297,28 @@ describe('App.vue 回收站中心区视图（T4）', () => {
     expect(center![0]).not.toMatch(/<ChatPanel\s+v-(?:else|if)/)
     // 三栏布局保留：回收站不是 anyOverlayOpen 的一员（否则左栏消失、点会话回聊天不可达）
     expect(appSource).toMatch(
-      /anyOverlayOpen = computed\(\(\) => showSettings\.value \|\| showEval\.value \|\| showTrace\.value\)/
+      /anyOverlayOpen = computed\(\s*\(\) => showSettings\.value \|\| showEval\.value \|\| showFeeds\.value \|\| showTrace\.value\s*\)/
     )
     expect(appSource).not.toContain('showTrash.value || showSettings.value')
   })
 
-  it('回收站与三个全屏 view 互斥：openTrash 清三者，open* 反向清 showTrash', () => {
+  it('回收站与四个全屏 view 互斥：openTrash 清四者，open* 反向清 showTrash', () => {
     const trash = appSource.match(/function openTrash\(\)[\s\S]*?\n\}/)
     expect(trash, '未找到 openTrash').toBeTruthy()
     expect(trash![0]).toContain('if (showTrash.value) return')
-    for (const o of ['showSettings', 'showEval', 'showTrace']) {
+    for (const o of ['showSettings', 'showEval', 'showFeeds', 'showTrace']) {
       expect(trash![0], `openTrash 未关 ${o}`).toContain(`${o}.value = false`)
     }
-    for (const fn of ['openTrace', 'openSettings', 'openEval', 'openChat']) {
+    for (const fn of ['openTrace', 'openSettings', 'openEval', 'openFeeds', 'openChat']) {
       const body = appSource.match(new RegExp(`function ${fn}\\([^)]*\\)[\\s\\S]*?\\n\\}`))
       expect(body, `未找到 ${fn}`).toBeTruthy()
       expect(body![0], `${fn} 未关 showTrash`).toContain('showTrash.value = false')
     }
   })
 
-  it('currentView 五值派生（回收站算一个视图，轨道无激活项）', () => {
+  it('currentView 六值派生（回收站算一个视图，轨道无激活项）', () => {
     expect(appSource).toMatch(
-      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'settings' \| 'trash'>\(/
+      /const currentView = computed<'chat' \| 'trace' \| 'eval' \| 'feeds' \| 'settings' \| 'trash'>\(/
     )
     expect(appSource).toContain("if (showTrash.value) return 'trash'")
   })

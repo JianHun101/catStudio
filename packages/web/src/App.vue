@@ -5,6 +5,7 @@ import ChatPanel from './components/ChatPanel.vue'
 import SessionAgentsPanel from './components/SessionAgentsPanel.vue'
 import SettingsView from './views/SettingsView.vue'
 import EvaluationView from './views/EvaluationView.vue'
+import FeedsView from './views/FeedsView.vue'
 import TraceView from './views/TraceView.vue'
 import TrashView from './components/TrashView.vue'
 import EvalAlertBanner from './components/EvalAlertBanner.vue'
@@ -18,11 +19,14 @@ const showSettings = ref(false)
 /** 全屏评估中心 view 切换（E4-B，照 SettingsView 同款模式）——入口在根级轨道（设置上方） */
 const showEval = ref(false)
 
+/** 全屏「前沿」每日汇总 view 切换（FD-1）——入口在根级轨道（设置上方、评估下方） */
+const showFeeds = ref(false)
+
 /** 全屏执行追踪 view 切换（T2）——入口在根级轨道 ⚙，另有气泡 footer ⚙ 带预选进入 */
 const showTrace = ref(false)
 
 /**
- * 回收站视图（T4）。它与三个全屏页**互斥**，但**不是覆盖层**：回收站是中心区视图
+ * 回收站视图（T4）。它与四个全屏页**互斥**，但**不是覆盖层**：回收站是中心区视图
  * （左栏会话列表保留，点任一会话即回到聊天）。因此它决定 `.panel-center` 渲染什么，
  * 而不是把整块 `.app-layout` 藏起来——否则「点会话回聊天」没有入口。
  */
@@ -31,18 +35,19 @@ const showTrash = ref(false)
 /** 气泡 ⚙ 进来时预选的执行 id（轨道直接进来为 null = 只看列表不预选） */
 const tracePreselect = ref<string | null>(null)
 
-/** 轨道四按钮的激活态单源：无覆盖层 = 聊天。`.on` 与 `aria-current` 都读它——
- *  两处各判一次的话，加第五个视图时必有一处漏改且不报错（复述面分叉老形态）。
- *  回收站也算一个视图（`trash`），但轨道没有对应按钮，故四种激活态之外不亮任何一项。 */
-const currentView = computed<'chat' | 'trace' | 'eval' | 'settings' | 'trash'>(() => {
+/** 轨道五按钮的激活态单源：无覆盖层 = 聊天。`.on` 与 `aria-current` 都读它——
+ *  两处各判一次的话，加第六个视图时必有一处漏改且不报错（复述面分叉老形态）。
+ *  回收站也算一个视图（`trash`），但轨道没有对应按钮，故五种激活态之外不亮任何一项。 */
+const currentView = computed<'chat' | 'trace' | 'eval' | 'feeds' | 'settings' | 'trash'>(() => {
   if (showSettings.value) return 'settings'
   if (showEval.value) return 'eval'
+  if (showFeeds.value) return 'feeds'
   if (showTrace.value) return 'trace'
   if (showTrash.value) return 'trash'
   return 'chat'
 })
 
-/** 打开执行追踪。三个全屏 view 互斥（同款语义：`v-else-if` 链 + `app-layout` 的 v-show）。
+/** 打开执行追踪。四个全屏 view 互斥（同款语义：`v-else-if` 链 + `app-layout` 的 v-show）。
  *  T4：已在追踪页且无新预选 = 无操作——轨道 ⚙ 必须幂等，否则点一下会把气泡带来的预选清掉。 */
 function openTrace(executionId: string | null = null): void {
   if (showTrace.value && executionId === null) return
@@ -50,6 +55,7 @@ function openTrace(executionId: string | null = null): void {
   showTrace.value = true
   showSettings.value = false
   showEval.value = false
+  showFeeds.value = false
   showTrash.value = false
 }
 
@@ -58,6 +64,7 @@ function openSettings(): void {
   if (showSettings.value) return
   showSettings.value = true
   showEval.value = false
+  showFeeds.value = false
   showTrace.value = false
   showTrash.value = false
 }
@@ -67,16 +74,28 @@ function openEval(): void {
   if (showEval.value) return
   showEval.value = true
   showSettings.value = false
+  showFeeds.value = false
   showTrace.value = false
   showTrash.value = false
 }
 
-/** 打开回收站（左栏头行回收站按钮）。与三个全屏页互斥；底层三栏保留（只换中心区内容）。 */
+/** 打开前沿每日汇总（FD-1：轨道 📰，评估下方、设置上方）。 */
+function openFeeds(): void {
+  if (showFeeds.value) return
+  showFeeds.value = true
+  showSettings.value = false
+  showEval.value = false
+  showTrace.value = false
+  showTrash.value = false
+}
+
+/** 打开回收站（左栏头行回收站按钮）。与四个全屏页互斥；底层三栏保留（只换中心区内容）。 */
 function openTrash(): void {
   if (showTrash.value) return
   showTrash.value = true
   showSettings.value = false
   showEval.value = false
+  showFeeds.value = false
   showTrace.value = false
 }
 
@@ -90,6 +109,7 @@ function closeTrash(): void {
 function openChat(): void {
   showSettings.value = false
   showEval.value = false
+  showFeeds.value = false
   showTrace.value = false
   showTrash.value = false
   tracePreselect.value = null
@@ -105,8 +125,10 @@ function onTraceJump(messageId: string, sessionId: string): void {
 
 /** 任何**全屏**视图开着时，底层三栏布局不显示（保活靠 v-show——切回来零重建）。
  *  回收站（`showTrash`）不在此列：它是中心区视图，左栏必须保留（点会话回聊天）；
- *  它与三个全屏页的互斥由 `open*` 函数逐个清理保证，不是靠这个开关。 */
-const anyOverlayOpen = computed(() => showSettings.value || showEval.value || showTrace.value)
+ *  它与四个全屏页的互斥由 `open*` 函数逐个清理保证，不是靠这个开关。 */
+const anyOverlayOpen = computed(
+  () => showSettings.value || showEval.value || showFeeds.value || showTrace.value
+)
 
 /** User manually toggled the left sidebar — once set, auto-hide on narrow windows
  *  respects explicit choice and won't auto-show when the window widens again. */
@@ -165,7 +187,7 @@ onUnmounted(() => {
     </div>
   </Transition>
 
-  <!-- 单删撤销 toast（T4）：宿在 App 根级而非 ChatPanel 内——回收站/三个全屏页打开时
+  <!-- 单删撤销 toast（T4）：宿在 App 根级而非 ChatPanel 内——回收站/四个全屏页打开时
        ChatPanel 被隐藏（v-show），toast 挂在它里面会一起被藏住，5 秒窗口静默过期。
        计时与动作都在 store（`undoToast` / `undoLastTrash`），这里只渲染。 -->
   <div v-if="store.undoToast" class="undo-trash-toast" role="status">
@@ -233,6 +255,17 @@ onUnmounted(() => {
       >
         📊
       </button>
+      <!-- 前沿每日汇总（FD-1）：评估下方、设置上方 -->
+      <button
+        class="rail-btn"
+        :class="{ on: currentView === 'feeds' }"
+        :aria-current="currentView === 'feeds' ? 'page' : undefined"
+        title="前沿"
+        aria-label="前沿"
+        @click="openFeeds()"
+      >
+        📰
+      </button>
       <div class="rail-sp"></div>
       <button
         class="rail-btn"
@@ -260,13 +293,15 @@ onUnmounted(() => {
       </button>
     </nav>
 
-    <!-- 内容区：三个覆盖层与三栏布局同处此列（v-if/v-else-if 链 + app-layout 的 v-show 互斥）。
+    <!-- 内容区：四个覆盖层与三栏布局同处此列（v-if/v-else-if 链 + app-layout 的 v-show 互斥）。
          轨道在这一层**之外** ⇒ 打开覆盖层不再吃掉轨道（T4 病灶）。
          覆盖层从 fixed inset 0 改为本列的弹性块（各自根元素 flex:1），故它们不再盖住轨道。 -->
     <div class="app-main">
       <SettingsView v-if="showSettings" />
 
       <EvaluationView v-else-if="showEval" />
+
+      <FeedsView v-else-if="showFeeds" />
 
       <!-- `:key` 绑预选 id：同一次会话里连点两条气泡的 ⚙ 要重新挂载，否则
            `onMounted` 只跑一次、第二次预选不生效（症状是「点了没反应」）。 -->
@@ -278,7 +313,7 @@ onUnmounted(() => {
       />
 
       <!-- app-layout 用 v-show 保活：切设置/评估/追踪页不卸载、切回零重建（SessionList 不重跑 onMounted、ChatPanel 不重建）；
-           三个全屏页仍 v-if/v-else-if 互斥。副作用是设计内收益：追踪页打开期间 socket 事件仍进 store（消息实时进缓存）。 -->
+           四个全屏页仍 v-if/v-else-if 互斥。副作用是设计内收益：追踪页打开期间 socket 事件仍进 store（消息实时进缓存）。 -->
       <div v-show="!anyOverlayOpen" class="app-layout" :class="{ 'left-closed': !leftOpen }">
         <aside class="panel-left">
           <div class="panel-inner">
