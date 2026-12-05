@@ -115,6 +115,30 @@ const readyDigest: FeedDigest = {
   ],
 }
 
+/** 两个源失败（批量重试用例的起点） */
+function digestWithTwoFailed(): FeedDigest {
+  return {
+    ...readyDigest,
+    sources: readyDigest.sources.map((s) =>
+      s.id === 'mit-tr-ai' || s.id === 'the-verge-ai'
+        ? { ...s, ok: false, via: null, error: 'HTTP 500' }
+        : s
+    ),
+  }
+}
+
+/** 指定源已恢复（批量重试轮询的中间/终态） */
+function digestWithRecovered(ids: string[]): FeedDigest {
+  const base = digestWithTwoFailed()
+  return {
+    ...base,
+    generatedAt: '2026-12-05T03:00:00.000Z',
+    sources: base.sources.map((s) =>
+      ids.includes(s.id) ? { ...s, ok: true, via: 'direct' as const, error: null } : s
+    ),
+  }
+}
+
 describe('FeedsView 静态结构（?raw）', () => {
   it('标题与产品约束文案：前沿 / 标题即原链接 / 技术细节只进 title', () => {
     expect(source).toContain('class="feeds-view" aria-label="前沿"')
@@ -225,7 +249,7 @@ describe('FeedsView 挂载', () => {
     // 6 条有 HN 记录：1 hero + 2 次条 + 3 卡片（第 4 名起）
     expect(wrapper.findAll('.feeds-hero-main')).toHaveLength(1)
     expect(wrapper.findAll('.feeds-hero-sub article')).toHaveLength(2)
-    expect(wrapper.findAll('.feeds-card')).toHaveLength(3)
+    expect(wrapper.findAll('.feeds-card:not(.feeds-card-placeholder)')).toHaveLength(3)
     expect(wrapper.findAll('.feeds-rank').map((n) => n.text())).toEqual([
       '01',
       '02',
@@ -242,6 +266,149 @@ describe('FeedsView 挂载', () => {
     expect(stats).toContain('源成功')
     expect(stats).toContain('摘要完成')
     expect(wrapper.findAll('.feeds-stat')).toHaveLength(4)
+  })
+
+  it('奇数张卡片补同色占位格，末行分隔线不断半格（P2-B）', async () => {
+    const heat = Array.from({ length: 4 }, (_, i) => ({
+      id: 200 + i,
+      sourceId: 'arxiv-cl',
+      sourceName: 'arXiv cs.CL',
+      title: `Heat ${i}`,
+      url: `https://arxiv.org/abs/${i}`,
+      summary: `摘要 ${i}`,
+      summaryStatus: 'ready' as const,
+      publishedAt: '2026-12-04T00:00:00.000Z',
+      heat: { points: 30 - i, comments: 1 },
+    }))
+    getFeedDigest.mockResolvedValueOnce({ ...readyDigest, items: heat })
+    let wrapper = mount(FeedsView)
+    await flushPromises()
+
+    // 4 条热度 → 1 张卡片（奇数）→ 补 1 个占位格
+    expect(wrapper.findAll('.feeds-card:not(.feeds-card-placeholder)')).toHaveLength(1)
+    const placeholder = wrapper.get('.feeds-card-placeholder')
+    expect(placeholder.attributes('aria-hidden')).toBe('true')
+    wrapper.unmount()
+
+    // 5 条热度 → 2 张卡片（偶数）→ 不补占位
+    getFeedDigest.mockResolvedValueOnce({
+      ...readyDigest,
+      items: [
+        ...heat,
+        {
+          ...heat[0],
+          id: 299,
+          title: 'Heat 5',
+          url: 'https://arxiv.org/abs/5',
+        },
+      ],
+    })
+    wrapper = mount(FeedsView)
+    await flushPromises()
+    expect(wrapper.findAll('.feeds-card:not(.feeds-card-placeholder)')).toHaveLength(2)
+    expect(wrapper.findAll('.feeds-card-placeholder')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('按来源缩排行恢复 MM-DD HH:mm（P3-2）', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const time = wrapper.get('.feed-item-time').text()
+    expect(time).toMatch(/^\d{2}-\d{2} \d{2}:\d{2}$/)
+  })
+
+  it('分组头圆点跟 source.ok 走：失败源的分组红点，成功源绿点（P3-3）', async () => {
+    getFeedDigest.mockResolvedValue({
+      ...readyDigest,
+      items: [
+        {
+          id: 9,
+          sourceId: 'mit-tr-ai',
+          sourceName: 'MIT TR',
+          title: 'Failed source item',
+          url: 'https://example.com/9',
+          summary: null,
+          summaryStatus: 'empty',
+          publishedAt: '2026-12-04T00:00:00.000Z',
+          heat: null,
+        },
+        readyDigest.items[2],
+      ],
+    })
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const heads = wrapper.findAll('.feeds-group-head')
+    const failedHead = heads.find((h) => h.text().includes('MIT TR'))!
+    expect(failedHead.get('.feeds-dot').classes()).toContain('bad')
+    const okHead = heads.find((h) => h.text().includes('量子位'))!
+    expect(okHead.get('.feeds-dot').classes()).toContain('ok')
+  })
+
+  it('页脚改为「最近 60 个有汇总的日期」（P3-4）', async () => {
+    getFeedDigest.mockResolvedValue(readyDigest)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    const footer = wrapper.get('.feeds-footer').text()
+    expect(footer).toContain('最近 60 个有汇总的日期 · 数据不自动删')
+    expect(footer).not.toContain('近 60 天视图')
+  })
+
+  it('批量重试：一快一慢不提前报完成，全部恢复才说「已恢复」（P2-C）', async () => {
+    vi.useFakeTimers()
+    try {
+      getFeedDigest.mockResolvedValueOnce(digestWithTwoFailed())
+      // 第 1 次轮询：MIT TR 恢复，The Verge 仍在后台
+      getFeedDigest.mockResolvedValueOnce(digestWithRecovered(['mit-tr-ai']))
+      // 第 2 次轮询：两个都恢复
+      getFeedDigest.mockResolvedValueOnce(digestWithRecovered(['mit-tr-ai', 'the-verge-ai']))
+
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+      const retry = wrapper.findAll('button').find((b) => b.text().includes('重试失败源'))
+      expect(retry).toBeDefined()
+      await retry!.trigger('click')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+      // 最快的源先回来：不能报完成，也不能报已恢复
+      expect(wrapper.text()).not.toContain('重试完成')
+      expect(wrapper.text()).not.toContain('已恢复')
+
+      await vi.advanceTimersByTimeAsync(2100)
+      await flushPromises()
+      expect(wrapper.text()).toContain('2 个失败源已恢复')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('批量重试到 120s 仍只有部分恢复 → 报 K/N，不出现「完成」（P2-C）', async () => {
+    vi.useFakeTimers()
+    try {
+      getFeedDigest.mockResolvedValueOnce(digestWithTwoFailed())
+      getFeedDigest.mockResolvedValue(digestWithRecovered(['mit-tr-ai']))
+
+      const wrapper = mount(FeedsView)
+      await flushPromises()
+      const retry = wrapper.findAll('button').find((b) => b.text().includes('重试失败源'))
+      await retry!.trigger('click')
+      await flushPromises()
+
+      await vi.advanceTimersByTimeAsync(60 * 2000)
+      await flushPromises()
+
+      expect(wrapper.text()).toContain('1/2 个源已恢复，其余仍在后台或仍失败')
+      expect(wrapper.text()).not.toContain('重试完成')
+      wrapper.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('按来源浏览：组头 = 源名 + N 条；缩排行标题即链接', async () => {
@@ -282,7 +449,8 @@ describe('FeedsView 挂载', () => {
     expect(banner).toContain('1 个源抓取失败')
     expect(banner).toContain('MIT TR')
     expect(banner).toContain('HTTP 500')
-    expect(wrapper.get('.feeds-statusbar').text()).toContain('1 个源未能直连，可能需要代理')
+    // P3-1：与横幅重复的「N 个源未能直连」状态格已删，避免换行时出现悬空竖线
+    expect(wrapper.get('.feeds-statusbar').text()).not.toContain('未能直连')
 
     const text = wrapper.text()
     expect(text).toContain('3 条缺发布时间已跳过')
@@ -309,13 +477,41 @@ describe('FeedsView 挂载', () => {
     expect(wrapper.text()).toContain('已入队 2 条摘要')
   })
 
-  it('已生成但零条目且非全失败 → 空态；全源失败 → 失败态而不是「还没生成」', async () => {
+  it('零条目 + 窗口内全已收录 → 空态文案准确，右栏源状态仍渲染（P2-A）', async () => {
     getFeedDigest.mockResolvedValue({ ...readyDigest, items: [] })
-    let wrapper = mount(FeedsView)
+    const wrapper = mount(FeedsView)
     await flushPromises()
-    expect(wrapper.text()).toContain('今日汇总已生成，但没有任何新条目')
-    wrapper.unmount()
 
+    expect(wrapper.text()).toContain('今日窗口内的条目都已收录过，没有新内容')
+    expect(wrapper.text()).not.toContain('正常源的内容都早于 60 天窗口')
+    // 右栏不再因为「没有条目」而整块消失
+    const sourcesPanel = wrapper.get('.feeds-sources')
+    expect(sourcesPanel.text()).toContain('arXiv cs.CL')
+    expect(sourcesPanel.text()).toContain('最近更新早于 60 天 · 今日无新增')
+    // 空态提示不再指向不存在的「上方每源一行」
+    expect(wrapper.text()).not.toContain('见上方每源一行')
+  })
+
+  it('零条目 + 所有正常源 stale → 空态说「早于 60 天窗口」，与「已收录」分开（P2-A）', async () => {
+    const staleAll: FeedDigest = {
+      ...readyDigest,
+      items: [],
+      sources: [
+        { ...readyDigest.sources[0], itemCount: 0, stale: true, skippedCount: 0 },
+        { ...readyDigest.sources[3], itemCount: 0, stale: true },
+      ],
+    }
+    getFeedDigest.mockResolvedValue(staleAll)
+    const wrapper = mount(FeedsView)
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('今日没有可收录的新内容：正常源的内容都早于 60 天窗口')
+    expect(wrapper.text()).not.toContain('窗口内的条目都已收录过')
+    expect(wrapper.get('.feeds-sources').text()).toContain('最近更新早于 60 天 · 今日无新增')
+    expect(wrapper.get('.feeds-sources').text()).toContain('The Verge')
+  })
+
+  it('全源失败 → 失败态而不是「还没生成」，右栏源状态仍渲染（P2-A）', async () => {
     getFeedDigest.mockResolvedValue({
       ...readyDigest,
       items: [],
@@ -327,10 +523,12 @@ describe('FeedsView 挂载', () => {
         error: 'network down',
       })),
     })
-    wrapper = mount(FeedsView)
+    const wrapper = mount(FeedsView)
     await flushPromises()
+
     expect(wrapper.text()).toContain('所有源都失败了')
     expect(wrapper.text()).not.toContain('今日汇总还没生成')
+    expect(wrapper.get('.feeds-sources').text()).toContain('network down')
   })
 
   it('请求失败 → 错误态 + 重试按钮；重试成功后渲染列表', async () => {

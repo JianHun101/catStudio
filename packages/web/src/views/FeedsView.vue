@@ -84,6 +84,33 @@ const allSourcesFailed = computed(
     digest.value.sources.every((s) => !s.ok)
 )
 
+/**
+ * 零条目空态的真实原因（P2-A）：`itemCount:0` 有两种来源——
+ * ① 正常源的内容全在 60 天窗口外（`stale:true`）；② 窗口内有候选但全部已收录（`stale:false`）。
+ * 两者不能共用一句「已收录」，否则会把「源没新内容」误说成「都收过了」。
+ */
+const emptyState = computed(() => {
+  const day = isToday.value ? '今日' : '该日'
+  const sources = digest.value?.sources ?? []
+  const ok = sources.filter((s) => s.ok)
+  const failed = sources.filter((s) => !s.ok)
+  const allStale = ok.length > 0 && ok.every((s) => s.stale)
+  const failHint =
+    failed.length > 0
+      ? `另有 ${failed.length} 个源抓取失败，内容情况未知；失败原因见右侧「源状态」。`
+      : ''
+  if (allStale) {
+    return {
+      title: `${day}没有可收录的新内容：正常源的内容都早于 60 天窗口`,
+      hint: failHint || '等这些源有新内容后，会重新出现在汇总里。',
+    }
+  }
+  return {
+    title: `${day}窗口内的条目都已收录过，没有新内容`,
+    hint: failHint || '已收录过的条目不会在同一天重复出现；源有新内容后会进入后续汇总。',
+  }
+})
+
 const selectedLabel = computed(() => digest.value?.date ?? '')
 /**
  * 只有「今天」允许重抓；历史日期是只读快照（服务端同样拒绝，见 P2-2）。
@@ -268,6 +295,36 @@ async function refresh(sourceId?: string): Promise<void> {
   }
 }
 
+/**
+ * 批量重试的完成判据（P2-C）：服务端每完成一个源就更新一次快照，
+ * 所以不能拿「`generatedAt` 变过一次」当完成——最快的源回来就会误报，
+ * 而且第一个源即便仍失败也会被报成完成。改为按目标源逐个看 `ok`：
+ * 全部恢复才说「已恢复」；到 120s 按实际恢复数报 K/N，不出现「完成」。
+ */
+function pollFailedRetry(targets: string[]): void {
+  stopPolling()
+  let tries = 0
+  pollTimer = setInterval(() => {
+    tries += 1
+    void load(true).then(() => {
+      if (!alive) return
+      const sources = digest.value?.sources ?? []
+      const healed = targets.filter((id) => sources.find((s) => s.id === id)?.ok === true).length
+      if (healed === targets.length) {
+        stopPolling()
+        refreshing.value = false
+        flash(`${targets.length} 个失败源已恢复`)
+        return
+      }
+      if (tries >= 60) {
+        stopPolling()
+        refreshing.value = false
+        flash(`${healed}/${targets.length} 个源已恢复，其余仍在后台或仍失败`)
+      }
+    })
+  }, 2000)
+}
+
 /** 失败横幅的「重试失败源」：逐源提交（服务端按 `date:sourceId` 分键，互不吞掉） */
 async function retryAllFailed(): Promise<void> {
   if (refreshing.value) return
@@ -278,13 +335,12 @@ async function retryAllFailed(): Promise<void> {
   const targets = failedSources.value.map((s) => s.id)
   if (targets.length === 0) return
   refreshing.value = true
-  const previous = digest.value?.status === 'ready' ? digest.value.generatedAt : null
   try {
     for (const sourceId of targets) {
       await api.refreshFeedDigest({ sourceId, date: selectedDate.value || undefined })
     }
     flash(`已提交 ${targets.length} 个失败源重试，正在后台抓取…`)
-    pollForNewDigest(previous, undefined, '失败源')
+    pollFailedRetry(targets)
   } catch (err: unknown) {
     refreshing.value = false
     flash(err instanceof Error && err.message ? err.message : '重拉失败')
@@ -307,6 +363,12 @@ async function retrySummaries(): Promise<void> {
   } finally {
     retrying.value = false
   }
+}
+
+/** 分组头圆点跟该源真实状态走（`source.ok`），不再恒绿 */
+function sourceOk(sourceId: string): boolean {
+  const source = (digest.value?.sources ?? []).find((s) => s.id === sourceId)
+  return source ? source.ok : true
 }
 
 function sourceStatusText(source: FeedDigest['sources'][number]): string {
@@ -443,9 +505,6 @@ onBeforeUnmount(() => {
               {{ failedSources.length }} · 已禁用 {{ disabledCount }}
             </span>
           </span>
-          <span v-if="failedSources.length > 0" class="feeds-status-cell feeds-status-warn">
-            {{ failedSources.length }} 个源未能直连，可能需要代理
-          </span>
           <span v-if="digest.status === 'ready'" class="feeds-status-cell">
             HN 热度 <b>{{ heatItems.length }} 条</b> · 其余按来源
           </span>
@@ -493,19 +552,9 @@ onBeforeUnmount(() => {
           </p>
         </div>
 
-        <div v-else-if="allSourcesFailed" class="feeds-state feeds-state-error">
-          <p>{{ isToday ? '今日' : '该日' }}汇总已尝试抓取，但所有源都失败了。</p>
-          <p class="feeds-hint">失败原因见上方横幅；不会自动重试，可点「重新拉取」或单源重试。</p>
-        </div>
-
-        <div v-else-if="digest.items.length === 0" class="feeds-state">
-          <p>{{ isToday ? '今日' : '该日' }}汇总已生成，但没有任何新条目。</p>
-          <p class="feeds-hint">已收录过的条目不会重复出现；源状态见上方每源一行。</p>
-        </div>
-
         <template v-else>
-          <!-- ═══ 头条区：hero（第 1 名）+ 次条（第 2/3 名）+ 今日数字 ═══ -->
-          <section class="feeds-hero">
+          <!-- ═══ 头条区：hero（第 1 名）+ 次条（第 2/3 名）+ 今日数字（仅当有内容） ═══ -->
+          <section v-if="digest.items.length > 0" class="feeds-hero">
             <div v-if="heatItems.length > 0" class="feeds-heat" aria-label="热度">
               <article v-if="heroItem" class="feeds-hero-main">
                 <div class="feeds-badge-row">
@@ -618,95 +667,123 @@ onBeforeUnmount(() => {
             </aside>
           </section>
 
-          <!-- ═══ 主体双栏：左（热度榜第 4 名起 + 按来源浏览）/ 右（源状态） ═══ -->
+          <!-- ═══ 主体双栏：左（内容或空态）/ 右（源状态；空态与全失败态同样渲染） ═══ -->
           <div class="feeds-grid">
             <div class="feeds-main-col">
-              <section v-if="cardItems.length > 0" class="feeds-cards-section" aria-label="热度榜">
-                <div class="feeds-col-head">
-                  <h2>热度榜</h2>
-                  <span>第 4 名起 · 有外部讨论信号</span>
-                  <span class="rule"></span>
-                </div>
-                <div class="feeds-cards">
-                  <article v-for="(item, index) in cardItems" :key="item.id" class="feeds-card">
-                    <div class="feeds-badge-row">
-                      <span class="feeds-rank">{{ rank(index + 4) }}</span>
-                      <span class="feeds-src">{{ item.sourceName }}</span>
-                      <span
-                        class="feeds-heat-badge small"
-                        :title="`Hacker News ${item.heat?.points} points · ${item.heat?.comments} 评论`"
-                      >
-                        🔥 {{ item.heat?.points }} points
-                      </span>
-                    </div>
-                    <h3>
-                      <a
-                        class="feed-item-title"
-                        :href="item.url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        :title="`在新标签页打开链接：${item.url}`"
-                      >
-                        {{ item.title }}
-                      </a>
-                    </h3>
-                    <div
-                      class="feeds-card-sum"
-                      :class="{ muted: summaryMuted(item) }"
-                      :title="'摘要由本地 qwen3.8:27b 依据源描述生成，非原文照搬'"
-                    >
-                      {{ summaryText(item) }}
-                    </div>
-                    <div class="feeds-card-foot">
-                      <span>{{ fmtUtcShort(item.publishedAt) }}</span>
-                    </div>
-                  </article>
-                </div>
-              </section>
+              <div v-if="allSourcesFailed" class="feeds-state feeds-state-error">
+                <p>{{ isToday ? '今日' : '该日' }}汇总已尝试抓取，但所有源都失败了。</p>
+                <p class="feeds-hint">
+                  失败原因见上方横幅；不会自动重试，可点「重新拉取」或右栏「重试此源」。
+                </p>
+              </div>
 
-              <section class="feeds-rest" aria-label="按来源浏览">
-                <div class="feeds-col-head">
-                  <h2>按来源浏览</h2>
-                  <span>没有排进热度榜的条目 · 按出处归类，组内按时间倒序</span>
-                  <span class="rule"></span>
-                </div>
+              <div v-else-if="digest.items.length === 0" class="feeds-state">
+                <p>{{ emptyState.title }}</p>
+                <p class="feeds-hint">{{ emptyState.hint }}</p>
+              </div>
 
+              <template v-else>
                 <section
-                  v-for="group in sourceGroups"
-                  :key="group.id"
-                  class="feeds-group"
-                  :aria-label="group.name"
+                  v-if="cardItems.length > 0"
+                  class="feeds-cards-section"
+                  aria-label="热度榜"
                 >
-                  <div class="feeds-group-head">
-                    <span class="feeds-dot ok" aria-hidden="true"></span>
-                    <b>{{ group.name }}</b>
-                    <span class="feeds-group-n">{{ group.items.length }} 条</span>
+                  <div class="feeds-col-head">
+                    <h2>热度榜</h2>
+                    <span>第 4 名起 · 有外部讨论信号</span>
+                    <span class="rule"></span>
                   </div>
-                  <ul class="feeds-list">
-                    <li v-for="item in group.items" :key="item.id" class="feed-item">
-                      <a
-                        class="feed-item-title"
-                        :href="item.url"
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        :title="`在新标签页打开链接：${item.url}`"
-                      >
-                        {{ item.title }}
-                      </a>
-                      <p
-                        class="feed-item-summary"
+                  <div class="feeds-cards">
+                    <article v-for="(item, index) in cardItems" :key="item.id" class="feeds-card">
+                      <div class="feeds-badge-row">
+                        <span class="feeds-rank">{{ rank(index + 4) }}</span>
+                        <span class="feeds-src">{{ item.sourceName }}</span>
+                        <span
+                          class="feeds-heat-badge small"
+                          :title="`Hacker News ${item.heat?.points} points · ${item.heat?.comments} 评论`"
+                        >
+                          🔥 {{ item.heat?.points }} points
+                        </span>
+                      </div>
+                      <h3>
+                        <a
+                          class="feed-item-title"
+                          :href="item.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          :title="`在新标签页打开链接：${item.url}`"
+                        >
+                          {{ item.title }}
+                        </a>
+                      </h3>
+                      <div
+                        class="feeds-card-sum"
                         :class="{ muted: summaryMuted(item) }"
                         :title="'摘要由本地 qwen3.8:27b 依据源描述生成，非原文照搬'"
                       >
                         {{ summaryText(item) }}
-                      </p>
-                      <time class="feed-item-time" :datetime="item.publishedAt">
-                        {{ hm(item.publishedAt) }}
-                      </time>
-                    </li>
-                  </ul>
+                      </div>
+                      <div class="feeds-card-foot">
+                        <span>{{ fmtUtcShort(item.publishedAt) }}</span>
+                      </div>
+                    </article>
+                    <!-- 卡片数为奇数时补一个与页面同色的占位格：否则 1px 缝的容器底色会铺满半格 -->
+                    <div
+                      v-if="cardItems.length % 2 === 1"
+                      class="feeds-card feeds-card-placeholder"
+                      aria-hidden="true"
+                    ></div>
+                  </div>
                 </section>
-              </section>
+
+                <section class="feeds-rest" aria-label="按来源浏览">
+                  <div class="feeds-col-head">
+                    <h2>按来源浏览</h2>
+                    <span>没有排进热度榜的条目 · 按出处归类，组内按时间倒序</span>
+                    <span class="rule"></span>
+                  </div>
+
+                  <section
+                    v-for="group in sourceGroups"
+                    :key="group.id"
+                    class="feeds-group"
+                    :aria-label="group.name"
+                  >
+                    <div class="feeds-group-head">
+                      <span
+                        class="feeds-dot"
+                        :class="sourceOk(group.id) ? 'ok' : 'bad'"
+                        aria-hidden="true"
+                      ></span>
+                      <b>{{ group.name }}</b>
+                      <span class="feeds-group-n">{{ group.items.length }} 条</span>
+                    </div>
+                    <ul class="feeds-list">
+                      <li v-for="item in group.items" :key="item.id" class="feed-item">
+                        <a
+                          class="feed-item-title"
+                          :href="item.url"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          :title="`在新标签页打开链接：${item.url}`"
+                        >
+                          {{ item.title }}
+                        </a>
+                        <p
+                          class="feed-item-summary"
+                          :class="{ muted: summaryMuted(item) }"
+                          :title="'摘要由本地 qwen3.8:27b 依据源描述生成，非原文照搬'"
+                        >
+                          {{ summaryText(item) }}
+                        </p>
+                        <time class="feed-item-time" :datetime="item.publishedAt">
+                          {{ fmtUtcShort(item.publishedAt) }}
+                        </time>
+                      </li>
+                    </ul>
+                  </section>
+                </section>
+              </template>
             </div>
 
             <aside class="feeds-side">
@@ -769,9 +846,9 @@ onBeforeUnmount(() => {
           </div>
 
           <footer class="feeds-footer">
-            <span>近 60 天视图（数据不自动删，可查更早日期）</span>
+            <span>最近 60 个有汇总的日期 · 数据不自动删</span>
             <span class="feeds-footer-sp"></span>
-            <span>
+            <span v-if="digest.items.length > 0">
               本期 {{ noSummaryStats.total }} 条 · 摘要 {{ noSummaryStats.ready }}/{{
                 noSummaryStats.total
               }}
@@ -950,7 +1027,6 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 8px;
   padding: 9px 14px;
-  border-right: 1px solid var(--border-subtle);
   font-size: 12px;
   color: var(--text-secondary);
 }
@@ -960,17 +1036,9 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.feeds-status-cell:last-child {
-  border-right: 0;
-}
-
 .feeds-status-actions {
   margin-left: auto;
   gap: 10px;
-}
-
-.feeds-status-warn {
-  color: var(--accent-yellow);
 }
 
 .feeds-status-readonly {
@@ -1402,6 +1470,12 @@ onBeforeUnmount(() => {
 
 .feeds-card:hover {
   background: var(--bg-raised);
+}
+
+/* 奇数张卡片时补的占位格：与卡片同色，只负责让 1px 缝的分隔线在第末行连续 */
+.feeds-card-placeholder {
+  pointer-events: none;
+  background: var(--bg-surface);
 }
 
 .feeds-card h3 {
