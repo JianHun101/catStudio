@@ -112,14 +112,12 @@ onUnmounted(() => {
 
 <style scoped>
 .eval-alert {
-  position: fixed;
-  top: 8px;
-  left: 64px;
-  right: 16px;
-  z-index: 70;
+  /* 文档流：挂在 .app-main 首位，用高度把内容推下去（旧 fixed 会盖住前沿页头） */
+  flex-shrink: 0;
   display: flex;
   align-items: flex-start;
   gap: 12px;
+  margin: 8px 16px 0;
   padding: 10px 14px;
   border-radius: 10px;
   background: var(--bg-elevated, #fff);
