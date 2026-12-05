@@ -1,12 +1,13 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="zh-CN">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>前沿 · B 热度头版（原型）</title>
     <!--
-      B 方案升级版：头条不再由人挑，改由「外部热度」排序。
+      B 方案：热度高的前置，其余按来源归类。
       示例数据，非真实抓取。一次性原型，定稿即删。
+      交互约定：标题即链接；技术细节只在 hover 提示里出现。
     -->
     <style>
       :root {
@@ -237,21 +238,37 @@
       .dot.bad {
         background: var(--red);
       }
-      .dot.run {
-        background: var(--accent);
-        animation: pulse 1.4s infinite;
-      }
-      @keyframes pulse {
-        50% {
-          opacity: 0.3;
-        }
-      }
       .status-cell b {
         color: var(--text);
         font-weight: 600;
       }
       .status-cell .sep {
         color: var(--line-strong);
+      }
+
+      /* ── 失败横幅（页面顶部常驻，不弹窗） ── */
+      .failbanner {
+        margin-top: 10px;
+        display: flex;
+        align-items: center;
+        gap: 9px;
+        padding: 9px 14px;
+        border: 1px solid rgba(192, 68, 86, 0.28);
+        border-radius: 9px;
+        background: rgba(192, 68, 86, 0.06);
+        font-size: 12.5px;
+        color: var(--text-2);
+      }
+      .failbanner b {
+        color: var(--red);
+        font-weight: 600;
+      }
+      .failbanner .sp {
+        flex: 1;
+      }
+      .failbanner .btn {
+        padding: 3px 10px;
+        font-size: 11.5px;
       }
 
       /* ── 头条 ── */
@@ -308,41 +325,15 @@
         font-size: 14.5px;
         margin: 10px 0 0;
         max-width: 62ch;
-      }
-      .abs {
-        margin-top: 12px;
-        padding-left: 11px;
-        border-left: 2px solid var(--accent-soft);
-        color: var(--text-2);
-        font-size: 13px;
-        max-width: 66ch;
-      }
-      .abs-label {
-        font-size: 10px;
-        letter-spacing: 0.08em;
-        color: var(--text-3);
-        text-transform: uppercase;
-        display: block;
-        margin-bottom: 3px;
-      }
-      .abs-label b {
-        color: var(--accent-text);
-        font-weight: 600;
+        cursor: help;
       }
       .hero-foot {
-        margin-top: 14px;
+        margin-top: 12px;
         display: flex;
         align-items: center;
         gap: 14px;
         font-size: 12px;
         color: var(--text-3);
-      }
-      .hero-foot a {
-        color: var(--accent-text);
-        font-weight: 600;
-      }
-      .hero-foot a:hover {
-        text-decoration: underline;
       }
 
       /* 头条区第 2、3 名 */
@@ -372,9 +363,10 @@
         color: var(--text-2);
         margin-top: 5px;
         display: -webkit-box;
-        -webkit-line-clamp: 2;
+        -webkit-line-clamp: 3;
         -webkit-box-orient: vertical;
         overflow: hidden;
+        cursor: help;
       }
       .hero-sub .foot {
         margin-top: 7px;
@@ -383,11 +375,6 @@
         gap: 8px;
         font-size: 11.5px;
         color: var(--text-3);
-      }
-      .hero-sub .foot a {
-        margin-left: auto;
-        color: var(--accent-text);
-        font-weight: 600;
       }
 
       /* ── 热度徽章 ── */
@@ -401,6 +388,7 @@
         padding: 2px 7px;
         white-space: nowrap;
         font-variant-numeric: tabular-nums;
+        cursor: help;
       }
       .heat.hn {
         background: rgba(232, 120, 40, 0.13);
@@ -414,12 +402,10 @@
         background: rgba(40, 140, 150, 0.12);
         color: #1e6f77;
       }
-      .heat.none {
-        background: transparent;
-        color: var(--text-3);
-        font-weight: 400;
-        border: 1px dashed var(--border);
-        padding: 1px 6px;
+      .heat.sm {
+        font-size: 10.5px;
+        padding: 1px 5px;
+        font-weight: 500;
       }
       .heat-dim {
         font-weight: 400;
@@ -491,6 +477,7 @@
         font-weight: 700;
         margin: 0;
         letter-spacing: 0.02em;
+        white-space: nowrap;
       }
       .col-head span {
         font-size: 11.5px;
@@ -545,6 +532,7 @@
         -webkit-line-clamp: 2;
         -webkit-box-orient: vertical;
         overflow: hidden;
+        cursor: help;
       }
       .card .foot {
         margin-top: auto;
@@ -555,38 +543,37 @@
         font-size: 11.5px;
         color: var(--text-3);
       }
-      .card .foot a {
-        margin-left: auto;
-        color: var(--accent-text);
-        font-weight: 600;
-      }
 
       /* ── 其余条目 ── */
       .rest {
         margin-top: 26px;
       }
       .srcgroup {
-        margin-bottom: 16px;
+        margin-bottom: 18px;
       }
       .srcgroup-head {
         display: flex;
-        align-items: center;
+        align-items: baseline;
         gap: 8px;
         margin-bottom: 6px;
         font-size: 11.5px;
         color: var(--text-3);
+        padding-bottom: 4px;
+        border-bottom: 1px solid var(--line);
       }
       .srcgroup-head b {
         color: var(--text-2);
         font-weight: 600;
         font-size: 12px;
       }
+      .srcgroup-head .desc {
+        color: var(--text-3);
+      }
       .srcgroup-head .n {
+        margin-left: auto;
         font-family: var(--font-mono);
         font-size: 10.5px;
-        background: var(--bg-sunk);
-        border-radius: 4px;
-        padding: 0 5px;
+        color: var(--text-3);
       }
       .li {
         display: flex;
@@ -601,6 +588,7 @@
       }
       .li .t {
         color: var(--text);
+        min-width: 0;
       }
       .li .t:hover {
         color: var(--accent-text);
@@ -616,13 +604,6 @@
         font-family: var(--font-mono);
         font-size: 11px;
         color: var(--text-3);
-      }
-      .li .no-sum {
-        font-size: 10.5px;
-        color: var(--text-3);
-        border: 1px dashed var(--border);
-        border-radius: 3px;
-        padding: 0 4px;
       }
 
       /* ── 源健康表 ── */
@@ -745,7 +726,7 @@
           <div>
             <div class="kicker">Frontier / Daily Digest</div>
             <h1>前沿</h1>
-            <div class="sub">每天后台跑一次 · 摘要由本地模型生成 · 每条都带原链接</div>
+            <div class="sub">AI 前沿 · 每天一次 · 点标题直接跳转</div>
           </div>
           <div class="top-actions">
             <div class="date-nav">
@@ -763,22 +744,32 @@
           <div class="status-cell">
             <span class="dot ok"></span>
             <span>今日汇总 <b>02:31</b> 完成</span>
-            <span class="sep">·</span>
-            <span>用时 <b>4m12s</b></span>
           </div>
-          <div class="status-cell">
-            <span class="dot ok"></span>
-            <span>摘要 <b>87 / 87</b></span>
-            <span class="sep">·</span>
-            <span>本地 <b>qwen3.5:9b</b></span>
+          <div
+            class="status-cell"
+            title="摘要由本机 qwen3.8:27b 依据原文描述译写，不使用旧知识库记忆，不阻塞条目入库"
+          >
+            <span class="dot warn"></span>
+            <span>摘要 <b>57 / 60</b> · 3 条无摘要（2 失败 · 1 源未提供）</span>
           </div>
           <div class="status-cell">
             <span class="dot warn"></span>
-            <span>网络：直连 <b>5</b> · 走镜像 <b>1</b> · 失败 <b>1</b></span>
+            <span>网络：直连 <b>5</b> · 镜像 <b>0</b> · 失败 <b>1</b> · 已禁用 <b>1</b></span>
           </div>
           <div class="status-cell">
-            <span>排序：外部热度 <b>23 条</b> + 来源权重 <b>64 条</b></span>
+            <span>HN 热度 <b>18 条</b> · 其余按来源</span>
           </div>
+        </div>
+
+        <!-- ═══ 失败横幅（顶部常驻；全失败时也是它，不是空态） ═══ -->
+        <div class="failbanner" role="status">
+          <span class="dot bad"></span>
+          <span
+            ><b>1 个源未能直连，可能需要代理</b> · Google DeepMind 超时 12s · 其余 5
+            个源不受影响</span
+          >
+          <span class="sp"></span>
+          <button class="btn">重试失败源</button>
         </div>
 
         <!-- ═══ 头条 ═══ -->
@@ -787,24 +778,22 @@
             <div class="badge-row">
               <span class="rank">01</span>
               <span class="src"><b>OpenAI News</b> · 12-04 23:10</span>
-              <span class="heat hn">🔥 HN 1580 <span class="heat-dim">· 1056 评论</span></span>
+              <span
+                class="heat hn"
+                title="Hacker News 1580 points · 1056 评论（Algolia 公开接口，按原文链接反查）"
+                >🔥 HN 1580 <span class="heat-dim">· 1056 评论</span></span
+              >
             </div>
             <h2><a href="#">GPT-6 is here: native multimodality, 2M context</a></h2>
-            <p class="lede">
+            <p class="lede" title="据原文描述译写，非原文照搬">
               官方发布 GPT-6，主打原生多模态与 200 万 token 上下文；技术报告、系统卡与 API
-              定价页同步更新。
+              定价页同步更新。模型在视觉基准 MMMU-Pro 上较 GPT-5.5 提升 11 个百分点；上下文超过 50
+              万 token 后单位成本翻倍，API 价格未变并新增批量档。
             </p>
-            <div class="abs">
-              <span class="abs-label">本地摘要 · <b>qwen3.5:9b</b> · 由原文改写，非原文照搬</span>
-              模型在视觉基准 MMMU-Pro 上相较 GPT-5.5 提升 11 个百分点；上下文扩到 200 万
-              token，但超过 50 万后单位成本翻倍。API 价格未变，新增批量档。
-            </div>
             <div class="hero-foot">
-              <a href="#">读原文 ↗</a>
-              <span>·</span>
               <span>HN 讨论 1056 条</span>
               <span>·</span>
-              <span>抓取于 02:28</span>
+              <span>系统卡与定价页可查</span>
             </div>
 
             <div class="hero-sub">
@@ -812,47 +801,49 @@
                 <div class="badge-row">
                   <span class="rank">02</span>
                   <span class="src">MIT TR · AI</span>
-                  <span class="heat hn">🔥 HN 486 <span class="heat-dim">· 210 评论</span></span>
+                  <span class="heat hn" title="Hacker News 486 points · 210 评论"
+                    >🔥 HN 486 <span class="heat-dim">· 210 评论</span></span
+                  >
                 </div>
                 <h3><a href="#">Gemini 4 Technical Report</a></h3>
-                <div class="sum">
+                <div class="sum" title="据原文描述译写，非原文照搬">
                   多模态基准、长上下文与工具调用的分项结果，首次公开推理成本曲线。
                 </div>
-                <div class="foot"><span>12-04 16:30</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 16:30</span></div>
               </article>
 
               <article>
                 <div class="badge-row">
                   <span class="rank">03</span>
-                  <span class="src">arXiv cs.CL</span>
-                  <span class="heat hf">♥ HF 1240</span>
+                  <span class="src">The Verge · AI</span>
+                  <span class="heat hn" title="Hacker News 142 points · 63 评论"
+                    >🔥 HN 142 <span class="heat-dim">· 63 评论</span></span
+                  >
                 </div>
-                <h3><a href="#">Qwen4-VL: Open Weights for Long-Video Grounding</a></h3>
-                <div class="sum">
-                  开放权重模型，报告长视频时序定位与片段检索；同时放出 20 段真实监控视频的评测集。
+                <h3><a href="#">The AI browser wars are now about memory, not models</a></h3>
+                <div class="sum" title="据原文描述译写，非原文照搬">
+                  浏览器厂商把竞争点从模型能力转向会话记忆与跨页上下文，隐私边界仍未解。
                 </div>
-                <div class="foot"><span>12-04 18:02</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 09:14</span></div>
               </article>
             </div>
           </div>
 
           <aside class="side">
             <h3>今日数字</h3>
-            <div class="stat"><span>收录条目</span><b>87</b></div>
+            <div class="stat"><span>收录条目</span><b>60</b></div>
             <div class="stat">
-              <span>有外部热度</span><b>23 <small>/ 87</small></b>
+              <span>有 HN 讨论</span><b>18 <small>/ 60</small></b>
             </div>
             <div class="stat">
               <span>源成功</span><b>5 <small>/ 6</small></b>
             </div>
             <div class="stat">
-              <span>摘要生成</span><b>87 <small>条</small></b>
+              <span>摘要完成</span><b>57 <small>/ 60 · 3 条无摘要（2 失败 · 1 未提供）</small></b>
             </div>
-            <div class="stat"><span>摘要耗时</span><b>3m40s</b></div>
             <div class="note">
-              <b>摘要不是源数据原文。</b>由本机
-              <b>qwen3.5:9b</b> 读标题与源描述后重写并译成中文，标注「本地摘要」。原文链接始终可点，
-              摘要只用来快速判断要不要读。
+              <b>先看热度，再按来源补齐。</b>有 HN
+              讨论的条目排前面；其余按出处归类，组名旁注明这个源是什么，方便你判断要不要看。
             </div>
           </aside>
         </section>
@@ -861,8 +852,8 @@
         <div class="body-grid">
           <div>
             <div class="col-head">
-              <h2>值得看</h2>
-              <span>热度 4–10 名 · 有外部信号优先</span>
+              <h2>热度榜</h2>
+              <span>第 4 名起 · 有外部讨论信号</span>
               <span class="rule"></span>
             </div>
 
@@ -870,73 +861,117 @@
               <article class="card">
                 <div class="row1">
                   <span class="rank">04</span>
-                  <span class="src">GitHub · huggingface/transformers</span>
-                  <span class="heat gh">⭐ 12.4k</span>
+                  <span class="src">GitHub · huggingface/transformers · ⭐12.4k</span>
+                  <span class="heat hn" title="Hacker News 128 points · 54 评论">🔥 HN 128</span>
                 </div>
                 <h3><a href="#">transformers v5.0: 统一视觉与文本管线</a></h3>
-                <div class="sum">
+                <div class="sum" title="据原文描述译写，非原文照搬">
                   新版把图像与文本预处理收进同一套 pipeline，旧版自定义 processor 需要迁移。
                 </div>
-                <div class="foot"><span>12-04 14:05</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 14:05</span></div>
               </article>
 
               <article class="card">
                 <div class="row1">
                   <span class="rank">05</span>
-                  <span class="src">量子位</span>
-                  <span class="heat none">无外部热度 · 按来源权重</span>
+                  <span class="src">arXiv cs.CL · ♥ HF 320</span>
+                  <span class="heat hn" title="Hacker News 112 points · 38 评论">🔥 HN 112</span>
                 </div>
-                <h3><a href="#">视觉榜单第一名，为什么在你的业务里可能排不进前三</a></h3>
-                <div class="sum">
-                  拆解三个常见错配：任务形态、评测集分布、推理成本；附一份自建小评测集的步骤。
+                <h3><a href="#">Molmo3: Grounded Video Understanding at Open Weights</a></h3>
+                <div class="sum" title="据原文描述译写，非原文照搬">
+                  开源权重与训练数据说明一并发布，用时空证据核验任务替代综合分，强调可复核。
                 </div>
-                <div class="foot"><span>12-04 15:22</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 08:50</span></div>
               </article>
 
               <article class="card">
                 <div class="row1">
                   <span class="rank">06</span>
-                  <span class="src">The Verge · AI</span>
-                  <span class="heat hn">🔥 HN 142 <span class="heat-dim">· 63 评论</span></span>
+                  <span class="src">MIT TR · AI</span>
+                  <span class="heat hn" title="Hacker News 96 points · 41 评论">🔥 HN 96</span>
                 </div>
-                <h3><a href="#">The AI browser wars are now about memory, not models</a></h3>
-                <div class="sum">
-                  浏览器厂商把竞争点从模型能力转向会话记忆与跨页上下文，隐私边界仍未解。
+                <h3><a href="#">AI 数据中心的电力账本，开始进入财报</a></h3>
+                <div class="sum" title="据原文描述译写，非原文照搬">
+                  三家云厂商把训练与推理用电单列，分析师开始按每 token 能耗横向比较。
                 </div>
-                <div class="foot"><span>12-04 09:14</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 06:15</span></div>
               </article>
 
               <article class="card">
                 <div class="row1">
                   <span class="rank">07</span>
-                  <span class="src">arXiv cs.CL</span>
-                  <span class="heat none">无外部热度 · 按来源权重</span>
+                  <span class="src">arXiv cs.CL · ♥ HF 890</span>
+                  <span class="heat hn" title="Hacker News 87 points · 29 评论">🔥 HN 87</span>
                 </div>
-                <h3><a href="#">Molmo3: Grounded Video Understanding at Open Weights</a></h3>
-                <div class="sum">
-                  开源权重与训练数据说明一并发布，用时空证据核验任务替代综合分，强调可复核。
+                <h3><a href="#">SmolVLM2: 手机端视觉模型的新基线</a></h3>
+                <div
+                  class="sum"
+                  style="color: var(--text-3); font-style: italic"
+                  title="摘要生成失败，可手动重拉"
+                >
+                  无摘要 · 摘要生成失败
                 </div>
-                <div class="foot"><span>12-04 08:50</span><a href="#">原文 ↗</a></div>
+                <div class="foot"><span>12-04 12:20</span></div>
+              </article>
+
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">08</span>
+                  <span class="src">GitHub · vllm-project/vllm · ⭐48.2k</span>
+                  <span class="heat hn" title="Hacker News 63 points · 22 评论">🔥 HN 63</span>
+                </div>
+                <h3><a href="#">vLLM v0.9: 多模态输入的连续批处理</a></h3>
+                <div class="sum" title="据原文描述译写，非原文照搬">
+                  图像与视频请求可以和文本请求混批，官方给出吞吐与首 token 延迟的对照。
+                </div>
+                <div class="foot"><span>12-04 07:40</span></div>
+              </article>
+
+              <article class="card">
+                <div class="row1">
+                  <span class="rank">09</span>
+                  <span class="src">The Verge · AI</span>
+                  <span class="heat hn" title="Hacker News 41 points · 17 评论">🔥 HN 41</span>
+                </div>
+                <h3><a href="#">OpenAI 把语音助手接进企业版工作区</a></h3>
+                <div
+                  class="sum"
+                  style="color: var(--text-3); font-style: italic"
+                  title="源描述为空或过短，未调用模型"
+                >
+                  源未提供摘要
+                </div>
+                <div class="foot"><span>12-04 08:32</span></div>
               </article>
             </div>
 
             <!-- 其余条目 -->
             <section class="rest">
               <div class="col-head">
-                <h2>其余补充</h2>
-                <span>按来源分组 · 按时间倒序 · 防止漏掉</span>
+                <h2>按来源浏览</h2>
+                <span>没有排进热度榜的条目 · 按出处归类，组内按时间倒序</span>
                 <span class="rule"></span>
               </div>
 
               <div class="srcgroup">
                 <div class="srcgroup-head">
                   <span class="dot ok"></span><b>arXiv cs.CL</b>
+                  <span class="desc">计算语言学预印本 · 每日更新</span>
                   <span class="n">18 条</span>
-                  <span>· 直连</span>
+                </div>
+                <div class="li">
+                  <a class="t" href="#">Qwen4-VL: Open Weights for Long-Video Grounding</a
+                  ><span class="meta"
+                    ><span class="heat hf sm" title="Hugging Face 1240 likes">♥ 1240</span
+                    ><span class="time">18:02</span></span
+                  >
                 </div>
                 <div class="li">
                   <a class="t" href="#">Sparse Attention Revisited: What Actually Saves Memory</a
-                  ><span class="meta"><span class="time">07:12</span></span>
+                  ><span class="meta"
+                    ><span class="heat hf sm" title="Hugging Face 76 likes">♥ 76</span
+                    ><span class="time">07:12</span></span
+                  >
                 </div>
                 <div class="li">
                   <a class="t" href="#"
@@ -952,8 +987,9 @@
               <div class="srcgroup">
                 <div class="srcgroup-head">
                   <span class="dot ok"></span><b>量子位</b>
+                  <span class="desc">中文 AI 产业媒体 · 追踪国内模型与产品发布</span>
+                  <span class="desc" style="color: var(--amber)">· 3 条缺发布时间已跳过</span>
                   <span class="n">10 条</span>
-                  <span>· 直连</span>
                 </div>
                 <div class="li">
                   <a class="t" href="#">Agent 评测正在从「能不能做」转向「做完对不对」</a
@@ -963,40 +999,32 @@
                   <a class="t" href="#">开源视觉模型为什么总在中文 OCR 上掉分</a
                   ><span class="meta"><span class="time">09:30</span></span>
                 </div>
+                <div class="li">
+                  <a class="t" href="#">一家创业公司把推理成本压到每千 token 三厘</a
+                  ><span class="meta"><span class="time">08:15</span></span>
+                </div>
               </div>
 
               <div class="srcgroup">
                 <div class="srcgroup-head">
-                  <span class="dot warn"></span><b>Hugging Face Blog</b>
-                  <span class="n">12 条</span>
-                  <span>· 走 hf-mirror 镜像</span>
+                  <span class="dot ok"></span><b>The Verge · AI</b>
+                  <span class="desc">英文科技媒体 AI 频道 · 产品与公司动态</span>
+                  <span class="n">10 条</span>
                 </div>
                 <div class="li">
-                  <a class="t" href="#">SmolVLM2: 手机端视觉模型的新基线</a
-                  ><span class="meta"
-                    ><span class="heat hf">♥ 890</span><span class="time">12:20</span></span
-                  >
-                </div>
-                <div class="li">
-                  <a class="t" href="#">Datasets 3.0 迁移指南</a
-                  ><span class="meta"><span class="time">10:02</span></span>
-                </div>
-                <div class="li">
-                  <a class="t" href="#">safetensors 加载性能再优化</a
-                  ><span class="meta"
-                    ><span class="no-sum">无摘要</span><span class="time">08:44</span></span
-                  >
+                  <a class="t" href="#">Meta 开源新的视频理解权重，许可证仍有限制</a
+                  ><span class="meta"><span class="time">08:32</span></span>
                 </div>
               </div>
 
               <div class="srcgroup">
                 <div class="srcgroup-head">
                   <span class="dot bad"></span><b>Google DeepMind</b>
+                  <span class="desc">官方博客 · 本次直连超时，本日无条目</span>
                   <span class="n">0 条</span>
-                  <span>· 本次超时</span>
                 </div>
                 <div class="li" style="color: var(--red); font-size: 12.5px">
-                  直连超时 12s，本日无条目；不计入失败源统计之外的其它影响。
+                  超时 12s，未拉取到内容；其他源不受影响。
                   <span class="meta"
                     ><button class="btn" style="padding: 3px 9px; font-size: 11.5px">
                       重试此源
@@ -1013,62 +1041,65 @@
             <div class="srcs">
               <div class="srcrow">
                 <span class="dot ok"></span><span class="nm">OpenAI News</span
-                ><span class="ct"><b>12</b> · 5🔥</span>
+                ><span class="ct"><b>12</b></span>
               </div>
               <div class="srcrow">
                 <span class="dot ok"></span><span class="nm">arXiv cs.CL</span
-                ><span class="ct"><b>18</b> · 0🔥</span>
+                ><span class="ct"><b>18</b></span>
               </div>
               <div class="srcrow">
                 <span class="dot ok"></span><span class="nm">量子位</span
-                ><span class="ct"><b>10</b> · 0🔥</span>
+                ><span class="ct"><b>10</b></span>
               </div>
               <div class="srcrow">
                 <span class="dot ok"></span><span class="nm">The Verge · AI</span
-                ><span class="ct"><b>10</b> · 3🔥</span>
+                ><span class="ct"><b>10</b></span>
               </div>
               <div class="srcrow">
                 <span class="dot ok"></span><span class="nm">MIT TR · AI</span
-                ><span class="ct"><b>10</b> · 2🔥</span>
-              </div>
-              <div class="srcrow">
-                <span class="dot warn"></span><span class="nm">Hugging Face Blog</span
-                ><span class="ct"><b>12</b> · 走镜像</span>
+                ><span class="ct"><b>10</b></span>
               </div>
               <div class="srcrow">
                 <span class="dot bad"></span><span class="nm">Google DeepMind</span
                 ><span class="ct">超时</span>
               </div>
+              <div class="srcrow" style="opacity: 0.55">
+                <span class="dot" style="background: var(--text-3)"></span
+                ><span class="nm">已禁用源</span><span class="ct">1 个 · 不参与抓取</span>
+              </div>
             </div>
 
             <div class="netlegend">
-              <i>直连</i> = 无需代理即达 · <i>走镜像</i> = 主站不通，自动换 hf-mirror ·
-              <i>失败</i> = 本日放弃，页面留痕，可手动重试
+              <i>直连</i> = 无需代理即达 · <i>镜像</i> = 主站不通，自动换可用镜像 · <i>失败</i> =
+              本日放弃，页面留痕，可手动重试 · <i>已禁用</i> =
+              源本身不可用（403），不参与抓取、不计入失败 · <i>休眠</i> = 可抓内容都早于 60
+              天，今日无新增，不计失败（显示「最近更新早于 60 天 · 今日无新增」）
             </div>
 
             <div class="how">
               <h3>排序怎么来的</h3>
               <ol>
+                <li><b>有 Hacker News 讨论</b>的条目排在前面，按 points 降序</li>
+                <li><b>其余条目</b>按来源归类，组内按发布时间倒序，不另算权重</li>
                 <li>
-                  <b>有外部热度</b>的条目按热度分排序（HN 分数、GitHub stars、HF likes 归一后相加）
+                  <b>GitHub stars、HF likes 只作参考显示</b
+                  >，不参与排序——它们是仓库和模型的人气，不是这条内容的热度
                 </li>
-                <li><b>没有热度</b>的按「来源权重 × 新鲜度」排序，页面上标明是这一轨</li>
-                <li><b>不用模型打分</b>——模型只做摘要，不决定谁重要</li>
               </ol>
-              <div class="foot">每条的排序依据都写在卡片上，可复核。</div>
+              <div class="foot">所有条目都是当天的内容；有热度的在前，其余按来源归类。</div>
             </div>
 
             <div class="note warn" style="margin-top: 14px">
-              <b>网络不是全有全无。</b>今天直连能到 5 个源，Hugging Face 要换镜像， Reddit
-              直连不通（本日未启用），DeepMind 本次超时。所以是逐源判定，不是一刀切开关。
+              <b>网络不是全有全无。</b>今天直连能到 5 个源，DeepMind 本次超时，另有 1 个源
+              已禁用（403）。所以是逐源判定，不是一刀切开关；「失败」与「已禁用」分开计数。
             </div>
           </aside>
         </div>
 
         <div class="pagefoot">
-          <span>保留 60 天（默认视图窗口，数据不自动删）</span>
+          <span>近 60 天视图（数据不自动删，可查更早日期）</span>
           <span class="sp"></span>
-          <span>后台任务：启动后 60s 检查当天是否已生成，未生成则在后台跑，不阻塞启动</span>
+          <span>启动完成后在后台检查当天是否已生成，未生成则跑，不占用启动时间</span>
         </div>
       </main>
     </div>
