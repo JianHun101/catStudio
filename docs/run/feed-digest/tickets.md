@@ -78,7 +78,7 @@ status: active
 | lint            | `node scripts/lint.js` → 3 个包类型检查通过                                                                                                                                                                 |
 | 构建            | `tsc` 通过；`dist/server/src/feeds/sources.json` 已随 import 产出（构建版不会缺 JSON）                                                                                                                      |
 
-**A1–A6 状态（阶段 2 提交 `c5452e37` 后）**：A1/A2/A4/A5/A6 已由阶段 2 实跑覆盖（全量测试、
+**A1–A6 状态（阶段 2 `c5452e37`、返工 `8881312` 后）**：A1/A2/A4/A5/A6 已实跑覆盖（全量测试、
 真实 CLI、探针实例日志、补摘要幂等）；A3 真机截图与 3 条摘要抽检见
 `docs/run/feed-digest/a3-evidence.md`。上表是阶段 1 的历史证据，保留不改写。
 
