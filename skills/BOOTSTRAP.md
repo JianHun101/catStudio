@@ -16,7 +16,7 @@ skills/（唯一真相源）
 - 三方一致校验（阻塞）：`node scripts/skills-check-manifest.mjs`
 - 失效链接清理：`node scripts/skills-clean-stale.mjs`
 
-## 注册表（29 顶级 + 2 定制层）
+## 注册表（30 顶级 + 2 定制层）
 
 来源：`self` = 猫咖自研 / `mattpocock` = mattpocock 系 / `external` = 其他第三方（provenance 追踪）
 
@@ -32,10 +32,10 @@ skills/（唯一真相源）
 | break-tunnel-vision | 跳出牛角尖排障方法论                                       |
 | session-summary     | 生成 CatStudy 五段式会话总结（v1.1 起归自研维护）          |
 
-### mattpocock 系（mattpocock，12）
+### mattpocock 系（mattpocock，13）
 
 grill-me · grill-with-docs · session-handoff · implement · improve-codebase-architecture ·
-prototype · to-spec · to-tickets · triage · wayfinder · writing-for-agents · code-review
+prototype · teach · to-spec · to-tickets · triage · wayfinder · writing-for-agents · code-review
 
 （v1.1 主线：`grill-with-docs → to-spec → to-tickets → implement → code-review`；
 `to-spec`=旧 `to-prd` 改名、`to-tickets`=旧 `to-issues` 改名+并 `to-plan`、`wayfinder` 全新、`code-review` 取代旧 `review`）
@@ -84,3 +84,7 @@ catstudy-quality-gate · catstudy-receive-review
 edit-article · obsidian-vault · design-an-interface · qa · request-refactor-plan ·
 ubiquitous-language · loop-me · migrate-to-shoehorn · review · scaffold-exercises ·
 setup-matt-pocock-skills · teach · writing-beats · writing-fragments · writing-shape）已删除。
+
+`teach` 于 2026-12-09 应需重新纳入（上游 pin `1fffdf0c`，`skills/productivity/teach/`）：
+三个 `*-FORMAT.md` 兄弟文档已内联为 `skills/teach/SKILL.md` 文末附录——`read_skill` 只读
+`SKILL.md`，兄弟文件对猫不可达（先例 `writing-for-agents`）；`agents/openai.yaml` 不 vendor。

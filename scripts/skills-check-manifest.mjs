@@ -4,7 +4,7 @@
  *                           + requires_mcp 运行时健康检查（红示 advisory，不阻塞）
  *
  * 校验项：
- *   1. manifest.yaml `skills:` 下的登记 ↔ `skills/` 顶级 skill 目录 双向覆盖（27/27）
+ *   1. manifest.yaml `skills:` 下的登记 ↔ `skills/` 顶级 skill 目录 双向覆盖（30/30）
  *   2. 每个 SKILL.md frontmatter 的 name 与目录名一致、description 存在
  *   3. 每个登记的 skill 有 source 标记（self / mattpocock / external），取值合法
  *   4. catstudy/ 定制层不参与顶级计数（随迁保留，另行校验其 2 个 skill 的 frontmatter）

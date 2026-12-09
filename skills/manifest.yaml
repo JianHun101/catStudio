@@ -198,6 +198,20 @@ skills:
     not_for: |
       production work — prototypes are throwaway by design (use implement).
     category: '外部技能'
+  teach:
+    source: mattpocock
+    use_when: |
+      the user wants to learn a new skill or concept over multiple sessions, within a dedicated teaching workspace.
+    not_for: |
+      one-off explanations or questions that don't need a persistent learning workspace.
+    category: '教学'
+    triggers:
+      - '教我'
+      - '学习计划'
+      - '课程'
+      - '学习记录'
+      - '学习一个主题'
+    output: 'a mission-grounded teaching workspace with HTML lessons, reference documents, and learning records.'
   to-spec:
     source: mattpocock
     category: '外部技能'
@@ -293,7 +307,7 @@ skills:
 # ── 项目定制层（catstudy/，随迁保留，一期不切路由）──
 # 2 个 catstudy-* 定制 skill 与顶级同名 skill 是两套不同定义：
 # 当前 manifest 路由顶级通用版；定制版转正评估列二期。
-# catstudy/ 内部条目不参与顶级计数（28/28），由 check-manifest 单独校验前缀。
+# catstudy/ 内部条目不参与顶级计数（30/30），由 check-manifest 单独校验前缀。
 # 投递型定制层（handoff）已按 ADR-0014 §3 移除——投递外移后其存在理由消亡，内容并入基础技能。
 # request-review 于 2026-09-10 回流为顶级技能（ADR-0014 §5 修订）：hook 不再机械投递，改由作者自行发起。
 catstudy:

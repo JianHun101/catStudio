@@ -2,7 +2,7 @@
 /**
  * skills-gen-catalog.mjs — 从 SKILL.md frontmatter 生成 SKILL_CATALOG（注入目录单一源）
  *
- * 病灶：`packages/shared/src/skill-catalog.ts` 里的 13 条一句话目录是**手抄**的，
+ * 病灶：`packages/shared/src/skill-catalog.ts` 里的 14 条一句话目录是**手抄**的，
  * 与 `skills/<name>/SKILL.md` 的 frontmatter 各说各话。本脚本把 frontmatter 定为
  * 唯一源，生成 `SKILL_CATALOG` 并写回标记块；`--check` 只比对不写盘（幂等门）。
  *
@@ -166,7 +166,7 @@ function validateTriggers(triggers, name) {
   }
 }
 
-/** 读 13 份 frontmatter，返回 `[{ name, value }]`（顺序 = 白名单序）。 */
+/** 读 14 份 frontmatter，返回 `[{ name, value }]`（顺序 = 白名单序）。 */
 export function buildCatalogEntries() {
   return SKILL_WHITELIST.map((name) => {
     const file = join(SKILLS_DIR, name, 'SKILL.md')
