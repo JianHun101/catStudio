@@ -100,6 +100,13 @@
       "skillPath": "skills/engineering/tdd/SKILL.md",
       "computedHash": "9e6073317af1454e148c982bec4092cfbc0220f63178e80a663428336bbc75b8"
     },
+    "teach": {
+      "source": "mattpocock/skills",
+      "sourceType": "github",
+      "skillPath": "skills/productivity/teach/SKILL.md",
+      "computedHash": "bacc49a6df5b694bc9e927387950afe56f1b6016acdfe5b61adcf8882983ce30",
+      "frontmatterAdapted": true
+    },
     "to-spec": {
       "source": "mattpocock/skills",
       "sourceType": "github",

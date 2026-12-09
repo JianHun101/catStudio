@@ -24,7 +24,7 @@
  * 机械投递，请求审查改由 Agent 自行发起；范围收窄——技能正文零路由，递送语义仍归状态机
  * FLOW_MAIN_CHAIN，见 execution/flow-state.ts）。
  *
- * 后 4 条 = 非流程链补充（判据只有「猫可自取范围」一条）：
+ * 后 5 条 = 非流程链补充（判据只有「猫可自取范围」一条）：
  * - `wayfinder`——**排除口径翻转**：原按「disable-model-invocation 是设计」排除，与
  *   `skills/manifest.yaml` 头部与 `skills/BOOTSTRAP.md` 明写的「disable-model-invocation 是
  *   上游来源标记，本仓库不构成访问约束」自相矛盾（ADR 0014 §6 白名单判据重构：MCP 白名单 =
@@ -39,6 +39,10 @@
  *   正解是 inline；本条落地时把该兄弟文件并进 `SKILL.md`（见该目录）。
  * - `unslop`——去 AI 味判据（`cursor/plugins` 的 `pstack/skills/unslop` 中文翻译，
  *   provenance 见 `skills-lock.json`）：任何产出文本的改写自查取用；与流程链无关。
+ * - `teach`——状态化教学（`mattpocock/skills` 的 `skills/productivity/teach` 逐字 vendor，
+ *   provenance 见 `skills-lock.json`）：在独立教学工作区按 Mission 长期教用户一个主题；
+ *   与流程链无关。2026-12-09 应需重新纳入（v1.1 对齐时曾整批丢弃）；上游三个
+ *   `*-FORMAT.md` 兄弟文档已内联为文末附录（`read_skill` 只读 `SKILL.md`）。
  */
 export const SKILL_WHITELIST: readonly string[] = [
   'grilling',
@@ -54,12 +58,13 @@ export const SKILL_WHITELIST: readonly string[] = [
   'design-taste-frontend',
   'writing-for-agents',
   'unslop',
+  'teach',
 ]
 
 /**
  * 技能名 → 一句话目录（read_skill 描述 + list_skills + system prompt 发现面共用同一本）。
  *
- * **下方标记块由 `scripts/skills-gen-catalog.mjs` 从 13 份 SKILL.md frontmatter 生成，
+ * **下方标记块由 `scripts/skills-gen-catalog.mjs` 从 14 份 SKILL.md frontmatter 生成，
  * 勿手改**——改技能目录请改 `skills/<name>/SKILL.md` 的 description / triggers，再跑
  * `node scripts/skills-gen-catalog.mjs`。`--check` 是幂等门（漂移即红）。
  *
@@ -94,5 +99,7 @@ export const SKILL_CATALOG: Record<string, string> = {
     '为 agent 写文档的元参考（指针措辞/信息层级/剪枝；写技能与 AGENTS.md 时取用）｜何时：creating or editing a skill, or modifying AGENTS.md or CLAUDE.md.｜触发：写给智能体、文档规范、技能编写、指针措辞、信息层级',
   unslop:
     '去 AI 味判据（AI 痕迹清单/改写自查；任何产出文本取用，外部 vendor 中文翻译）｜何时：any text is about to be delivered and must be checked for AI writing tells. Must always apply.｜触发：去 AI 味、文本改写、痕迹清理、自然表达、润色',
+  teach:
+    '状态化教学：在独立工作区里按 Mission 长期教用户一个主题（课程 / 参考卡 / 学习记录落成文件）｜何时：the user wants to learn a new skill or concept over multiple sessions, within a dedicated teaching workspace.｜触发：教我、学习计划、课程、学习记录、学习一个主题',
 }
 // ── END GENERATED SKILL_CATALOG

@@ -671,7 +671,7 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
     expect(Object.keys(SKILL_CATALOG)).toEqual(SKILL_WHITELIST)
   })
 
-  it('白名单定死 13 技能、request-review 回流、wayfinder 排除已撤销（口径翻转）', () => {
+  it('白名单定死 14 技能、request-review 回流、wayfinder 排除已撤销（口径翻转）', () => {
     expect(SKILL_WHITELIST).toEqual([
       'grilling',
       'to-spec',
@@ -686,6 +686,7 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
       'design-taste-frontend',
       'writing-for-agents',
       'unslop',
+      'teach',
     ])
     expect(SKILL_WHITELIST).toContain('request-review')
     // 2026-09-15 口径翻转：`disable-model-invocation` 是上游来源标记、本仓不构成访问约束
@@ -698,6 +699,8 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
     expect(SKILL_WHITELIST).toContain('writing-for-agents')
     // 2026-09-24 纳入：去 AI 味判据（非流程链补充，外部 vendor 中文翻译，provenance 见 lock）。
     expect(SKILL_WHITELIST).toContain('unslop')
+    // 2026-12-09 纳入：状态化教学（非流程链补充，上游 vendor 逐字；三个 FORMAT 兄弟文档已内联）。
+    expect(SKILL_WHITELIST).toContain('teach')
   })
 
   // T-D 验收「文案指向的技能名真实存在」——铁律文案点名的技能必须真在流程链清单内。
@@ -742,7 +745,7 @@ describe('MCP_TOOLS 工具面（tools/list 常驻载荷——工具 1+2 合成�
     for (const re of ROUTING_PATTERNS) expect(text).not.toMatch(re)
   })
 
-  it('13 份白名单技能正文零路由（A5：ROUTING_PATTERNS 全量扫，含 frontmatter）', () => {
+  it('14 份白名单技能正文零路由（A5：ROUTING_PATTERNS 全量扫，含 frontmatter）', () => {
     for (const name of SKILL_WHITELIST) {
       const text = readSkillDoc(name)
       for (const re of ROUTING_PATTERNS) {

@@ -8,12 +8,12 @@
  * 的既有判据同源（该脚本做的是「目录 ↔ manifest ↔ frontmatter」三方一致校验）。
  *
  * **两个展示字段各有其源，不是同一个源**（实测口径，不是设计偏好）：
- *   · `category` **只有 manifest 有**——SKILL.md frontmatter 无此字段，28/28 条
+ *   · `category` **只有 manifest 有**——SKILL.md frontmatter 无此字段，30/30 条
  *     manifest 登记都带 category（自研中文分类 / 三方 `'外部技能'`）。
- *   · `description` **manifest 只覆盖 7/28**——只有 7 个自研技能在 manifest 里手写了
- *     description，其余 21 条（mattpocock/external）只登记了 source/use_when/not_for/
+ *   · `description` **manifest 只覆盖 7/30**——只有 7 个自研技能在 manifest 里手写了
+ *     description，其余 23 条（mattpocock/external）只登记了 source/use_when/not_for/
  *     category。故取「manifest 手写优先、缺失回退 SKILL.md frontmatter」：manifest 的
- *     手写串是猫咖语境下的短blurb，优先；frontmatter 是技能自述、28/28 全覆盖
+ *     手写串是猫咖语境下的短blurb，优先；frontmatter 是技能自述、30/30 全覆盖
  *     （三方一致校验已强制该字段存在），保证下拉不出现空白描述项。
  *
  * **为什么必须只取 `skills:` 段**：manifest 里还有 `catstudy:`（2 条定制层登记）与
@@ -23,7 +23,7 @@
  * 把用户送去一个死端点。解析器遇 `skills:` 段外的顶级键即停（段内注释亦停）。
  *
  * **悬空条目（manifest 登记但无目录）不进结果**——同上，成员资格以目录为准，
- * manifest 只补字段。当前 main 上 `skills:` 段 28 条与 28 个目录恰好一一对应，
+ * manifest 只补字段。当前 main 上 `skills:` 段 30 条与 30 个目录恰好一一对应，
  * 悬空数为 0；这条是防御，不是当前数据形态。
  *
  * 源库定位与 `scripts/mcp-server-utils.mjs` 的 read_skill 同款：
@@ -148,7 +148,7 @@ export function parseManifestSkills(
 
 /**
  * 取 SKILL.md frontmatter 的 `description`（首个 `---` 块内）。
- * 支持单行标量与 folded `>` / literal `|` 块（2026-11 起 13 个白名单技能统一用 `>`，
+ * 支持单行标量与 folded `>` / literal `|` 块（2026-11 起 14 个白名单技能统一用 `>`，
  * 四段各占一行；旧实现只认单行，会把 `>` 原样当下拉描述）。
  * 非 frontmatter 开头 / 无该字段 → ''（由调用方回退，不抛）。
  */

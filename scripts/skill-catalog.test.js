@@ -2,7 +2,7 @@
  * skill-catalog.test.js — 注入目录单一源守卫
  *
  * 钉三件事：
- * 1. `SKILL_CATALOG` 与 13 份 SKILL.md frontmatter **零漂移**（生成器 --check）；
+ * 1. `SKILL_CATALOG` 与 14 份 SKILL.md frontmatter **零漂移**（生成器 --check）；
  * 2. frontmatter 契约：四段齐全 / triggers 3–6 条中文关键词 / 双引号 / 零 @ 零路由；
  * 3. 生成值形态 `<是什么>｜何时：<Use when>｜触发：<t1>、<t2>…` 对两个消费者同源。
  */
@@ -39,7 +39,7 @@ function frontmatterOf(text) {
 }
 
 describe('skills-gen-catalog — 幂等门', () => {
-  it('--check：生成物与 13 份 frontmatter 一致（exit 0）', () => {
+  it('--check：生成物与 14 份 frontmatter 一致（exit 0）', () => {
     const result = spawnSync(process.execPath, [GENERATOR, '--check'], {
       cwd: ROOT,
       encoding: 'utf8',
@@ -50,9 +50,9 @@ describe('skills-gen-catalog — 幂等门', () => {
 })
 
 describe('SKILL_CATALOG — 生成值形态', () => {
-  it('键集合与顺序 === SKILL_WHITELIST（13 条，一条不多一条不少）', () => {
+  it('键集合与顺序 === SKILL_WHITELIST（14 条，一条不多一条不少）', () => {
     expect(Object.keys(SKILL_CATALOG)).toEqual([...SKILL_WHITELIST])
-    expect(Object.keys(SKILL_CATALOG)).toHaveLength(13)
+    expect(Object.keys(SKILL_CATALOG)).toHaveLength(14)
   })
 
   it('每条为 `<是什么>｜何时：<Use when>｜触发：<3–6 个关键词>`', () => {
@@ -71,7 +71,7 @@ describe('SKILL_CATALOG — 生成值形态', () => {
     }
   })
 
-  it('13 行渲染结果总长 ≤ 3000 字符（注入体积预算守卫）', () => {
+  it('14 行渲染结果总长 ≤ 3000 字符（注入体积预算守卫）', () => {
     const entries = buildCatalogEntries()
     const total = entries.reduce((sum, { name, value }) => sum + `- ${name}: ${value}`.length, 0)
     expect(total, `实际 ${total} 字符（预算 3000）`).toBeLessThanOrEqual(3000)
@@ -88,7 +88,7 @@ describe('SKILL_CATALOG — 生成值形态', () => {
 })
 
 describe('SKILL.md frontmatter — 四段与 triggers 契约', () => {
-  it('13 份 description 四段齐全且非空', () => {
+  it('14 份 description 四段齐全且非空', () => {
     for (const name of SKILL_WHITELIST) {
       const { description } = parseSkillFrontmatter(readSkill(name), name)
       const parts = splitDescription(description, name)
